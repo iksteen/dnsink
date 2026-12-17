@@ -448,3 +448,26 @@ async fn entries_evicted_from_memory_are_read_from_disk() {
         );
     }
 }
+
+#[test]
+fn a_changed_tag_discards_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let tagged = |tag: &str| StoreConfig {
+        tag: Some(tag.into()),
+        ..cfg(dir.path())
+    };
+    let store = Store::open(tagged("anchors: a"), MockClock::new(T0)).unwrap();
+    store.put(&key(1), &entry(1, 3600, Validation::Secure), 0);
+    store.flush();
+    drop(store);
+    let store = Store::open(tagged("anchors: a"), MockClock::new(T0)).unwrap();
+    assert_eq!(store.len(), 1, "same tag: kept");
+    drop(store);
+    let store = Store::open(tagged("anchors: b"), MockClock::new(T0)).unwrap();
+    assert!(store.is_empty(), "other anchors: discarded");
+    store.put(&key(2), &entry(2, 3600, Validation::Secure), 0);
+    store.flush();
+    drop(store);
+    let store = Store::open(tagged("anchors: b"), MockClock::new(T0)).unwrap();
+    assert_eq!(store.len(), 1);
+}

@@ -1,0 +1,764 @@
+//! The TOML configuration file.
+//!
+//! Every key is optional: an empty file gives the defaults described in
+//! CLAUDE.md, which live in the `Default` impls of the runtime config
+//! types this module fills in. Unknown keys are errors, so a typo never
+//! silently falls back to a default.
+//!
+//! On reload ([`reload`]) the access list, overrides, rate limits and the
+//! cookie secret change in place; other sections need a restart.
+
+pub mod reload;
+mod units;
+
+#[cfg(test)]
+mod tests;
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Deserialize;
+use thiserror::Error;
+
+use crate::dnssec::encoding::hex_decode;
+use crate::dnssec::{DnssecLimits, root_trust_anchors};
+use crate::overrides::{Action, Override, OverrideSet, Pattern, parse_rdata};
+use crate::recursor::{Limits, RecursorConfig};
+use crate::server::ServerConfig;
+use crate::server::acl::{AccessList, Cidr, DEFAULT_ALLOW};
+use crate::server::rrl::RateLimitConfig;
+use crate::server::tcp::TcpConfig;
+use crate::server::udp::UdpConfig;
+use crate::store::StoreConfig;
+use crate::upstream::UpstreamConfig;
+use crate::wire::rdata::Ds;
+pub use units::{Dur, Size, parse_duration, parse_size};
+
+/// Where the binary looks for its config when none is given.
+pub const DEFAULT_PATH: &str = "/etc/dnsink/dnsink.toml";
+
+/// Stands for the default allowed networks in `access.allow`.
+pub const PRIVATE: &str = "private";
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("{path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("{0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("{key}: {msg}")]
+    Invalid { key: String, msg: String },
+}
+
+fn invalid(key: impl Into<String>, msg: impl Into<String>) -> ConfigError {
+    ConfigError::Invalid {
+        key: key.into(),
+        msg: msg.into(),
+    }
+}
+
+// --- the file as written -----------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawConfig {
+    pub server: RawServer,
+    pub access: RawAccess,
+    pub overrides: RawOverrides,
+    pub recursor: RawRecursor,
+    pub dnssec: RawDnssec,
+    pub cache: RawCache,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawServer {
+    pub listen: Option<Vec<String>>,
+    pub max_udp_payload: Option<u16>,
+    pub udp_max_inflight: Option<usize>,
+    pub tcp_idle_timeout: Option<Dur>,
+    pub tcp_max_connections: Option<usize>,
+    pub tcp_max_connections_per_client: Option<usize>,
+    pub tcp_max_inflight_per_connection: Option<usize>,
+    pub rate_limit: RawRateLimit,
+    pub cookies: RawCookies,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawRateLimit {
+    pub rate: Option<f64>,
+    pub burst: Option<f64>,
+    pub ipv4_prefix: Option<u8>,
+    pub ipv6_prefix: Option<u8>,
+    pub cookie_multiplier: Option<f64>,
+    pub slip: Option<u32>,
+    pub max_clients: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawCookies {
+    /// 32 hex digits. Share it between instances behind one address;
+    /// leave it out for a random secret that rotates by itself.
+    pub secret: Option<String>,
+    pub rotate_every: Option<Dur>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawAccess {
+    pub allow: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawOverrides {
+    pub ttl: Option<Dur>,
+    /// Pattern → records, in file order (the last tie-break).
+    pub names: toml::Table,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawRecursor {
+    pub qname_minimisation: Option<bool>,
+    pub ipv4: Option<bool>,
+    pub ipv6: Option<bool>,
+    pub max_upstream_queries: Option<usize>,
+    pub max_referrals: Option<usize>,
+    pub max_cname_chain: Option<usize>,
+    pub max_ns_lookups_per_delegation: Option<usize>,
+    pub max_subresolution_depth: Option<usize>,
+    pub max_servers_per_zone: Option<usize>,
+    pub udp_timeout: Option<Dur>,
+    pub tcp_timeout: Option<Dur>,
+    pub udp_attempts: Option<usize>,
+    pub use_0x20: Option<bool>,
+    pub use_cookies: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawDnssec {
+    pub validate: Option<bool>,
+    pub trust_anchors: Option<Vec<String>>,
+    pub max_key_tag_collisions: Option<usize>,
+    pub max_rrsigs_per_rrset: Option<usize>,
+    pub max_validations: Option<usize>,
+    pub max_nsec3_hashes: Option<usize>,
+    pub max_nsec3_iterations: Option<u16>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawCache {
+    pub memory: Option<Size>,
+    pub infra_memory: Option<Size>,
+    pub max_ttl: Option<Dur>,
+    pub max_negative_ttl: Option<Dur>,
+    pub min_ttl: Option<Dur>,
+    pub dir: Option<PathBuf>,
+    pub disk: Option<Size>,
+    pub infra_disk: Option<Size>,
+}
+
+// --- the checked result ------------------------------------------------------
+
+/// A validated configuration.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Addresses served over UDP and TCP.
+    pub listen: Vec<SocketAddr>,
+    pub server: ServerConfig,
+    pub udp: UdpConfig,
+    pub tcp: TcpConfig,
+    /// A fixed cookie secret; `None` means random, rotated every
+    /// `cookie_rotation`.
+    pub cookie_secret: Option<[u8; 16]>,
+    pub cookie_rotation: Duration,
+    pub acl: AccessList,
+    pub overrides: Arc<OverrideSet>,
+    pub recursor: RecursorConfig,
+    /// Disk stores for answers and delegations, if a cache dir is set.
+    pub stores: Option<(StoreConfig, StoreConfig)>,
+    raw: RawConfig,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config::parse("").expect("the empty config is valid")
+    }
+}
+
+/// Sections whose changes take effect only after a restart.
+const RESTART_ONLY: &[&str] = &["server", "recursor", "dnssec", "cache"];
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Config, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Config::parse(&text)
+    }
+
+    pub fn parse(text: &str) -> Result<Config, ConfigError> {
+        let raw: RawConfig = toml::from_str(text)?;
+        Config::build(raw)
+    }
+
+    /// The config as written.
+    pub fn raw(&self) -> &RawConfig {
+        &self.raw
+    }
+
+    /// Settings that differ from `self` in `new` but only apply after a
+    /// restart.
+    pub fn restart_needed(&self, new: &Config) -> Vec<&'static str> {
+        let strip = |s: &RawServer| RawServer {
+            rate_limit: RawRateLimit::default(),
+            cookies: RawCookies::default(),
+            ..s.clone()
+        };
+        let (a, b) = (&self.raw, &new.raw);
+        let changed = [
+            strip(&a.server) != strip(&b.server),
+            a.recursor != b.recursor,
+            a.dnssec != b.dnssec,
+            a.cache != b.cache,
+        ];
+        RESTART_ONLY
+            .iter()
+            .zip(changed)
+            .filter(|(_, c)| *c)
+            .map(|(s, _)| *s)
+            .collect()
+    }
+
+    /// Take the restart-only settings from `running`: after a reload
+    /// they describe what is actually in effect.
+    pub(crate) fn keep_restart_only(&mut self, running: &Config) {
+        self.listen = running.listen.clone();
+        self.server.max_udp_payload = running.server.max_udp_payload;
+        self.udp = running.udp.clone();
+        self.tcp = running.tcp.clone();
+        self.recursor = running.recursor.clone();
+        self.stores = running.stores.clone();
+        let r = &running.raw;
+        self.raw.server = RawServer {
+            rate_limit: self.raw.server.rate_limit.clone(),
+            cookies: self.raw.server.cookies.clone(),
+            ..r.server.clone()
+        };
+        self.raw.recursor = r.recursor.clone();
+        self.raw.dnssec = r.dnssec.clone();
+        self.raw.cache = r.cache.clone();
+    }
+
+    fn build(raw: RawConfig) -> Result<Config, ConfigError> {
+        let listen = listen_addrs(raw.server.listen.as_deref())?;
+        let server = server_config(&raw.server)?;
+        let (udp, tcp) = listener_configs(&raw.server)?;
+        let cookie_secret = raw
+            .server
+            .cookies
+            .secret
+            .as_deref()
+            .map(cookie_secret)
+            .transpose()?;
+        let cookie_rotation = raw
+            .server
+            .cookies
+            .rotate_every
+            .map_or(Duration::from_secs(86_400), |d| d.0);
+        if cookie_rotation < Duration::from_secs(60) {
+            return Err(invalid(
+                "server.cookies.rotate_every",
+                "must be at least 1m",
+            ));
+        }
+        let acl = access_list(raw.access.allow.as_deref())?;
+        let overrides = Arc::new(overrides(&raw.overrides)?);
+        let recursor = recursor_config(&raw)?;
+        let stores = store_configs(&raw.cache, &recursor)?;
+        Ok(Config {
+            listen,
+            server,
+            udp,
+            tcp,
+            cookie_secret,
+            cookie_rotation,
+            acl,
+            overrides,
+            recursor,
+            stores,
+            raw,
+        })
+    }
+}
+
+fn listen_addrs(listen: Option<&[String]>) -> Result<Vec<SocketAddr>, ConfigError> {
+    let key = "server.listen";
+    let default = ["0.0.0.0:53".to_string(), "[::]:53".to_string()];
+    let listen = listen.unwrap_or(&default);
+    if listen.is_empty() {
+        return Err(invalid(key, "no addresses to listen on"));
+    }
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+    for s in listen {
+        let addr: SocketAddr = s.parse().map_err(|_| {
+            invalid(
+                key,
+                format!("`{s}` is not an address:port (IPv6 as [::1]:53)"),
+            )
+        })?;
+        if addr.port() == 0 {
+            return Err(invalid(key, format!("`{s}` needs a port")));
+        }
+        for other in &addrs {
+            let same_family = other.is_ipv4() == addr.is_ipv4();
+            let overlap = *other == addr
+                || (same_family
+                    && other.port() == addr.port()
+                    && (other.ip().is_unspecified() || addr.ip().is_unspecified()));
+            if overlap {
+                return Err(invalid(key, format!("`{addr}` conflicts with `{other}`")));
+            }
+        }
+        addrs.push(addr);
+    }
+    Ok(addrs)
+}
+
+fn server_config(raw: &RawServer) -> Result<ServerConfig, ConfigError> {
+    let d = ServerConfig::default();
+    let max_udp_payload = raw.max_udp_payload.unwrap_or(d.max_udp_payload);
+    if !(512..=4096).contains(&max_udp_payload) {
+        return Err(invalid(
+            "server.max_udp_payload",
+            "must be between 512 and 4096",
+        ));
+    }
+    let r = &raw.rate_limit;
+    let dr = RateLimitConfig::default();
+    let rate_limit = RateLimitConfig {
+        rate: r.rate.unwrap_or(dr.rate),
+        burst: r.burst.unwrap_or(dr.burst),
+        ipv4_prefix: r.ipv4_prefix.unwrap_or(dr.ipv4_prefix),
+        ipv6_prefix: r.ipv6_prefix.unwrap_or(dr.ipv6_prefix),
+        cookie_multiplier: r.cookie_multiplier.unwrap_or(dr.cookie_multiplier),
+        slip: r.slip.unwrap_or(dr.slip),
+        max_entries: r.max_clients.unwrap_or(dr.max_entries),
+    };
+    let key = |k: &str| format!("server.rate_limit.{k}");
+    if !(rate_limit.rate > 0.0 && rate_limit.rate.is_finite()) {
+        return Err(invalid(key("rate"), "must be a positive number"));
+    }
+    if !(rate_limit.burst >= 1.0 && rate_limit.burst.is_finite()) {
+        return Err(invalid(key("burst"), "must be at least 1"));
+    }
+    if !(rate_limit.cookie_multiplier >= 1.0 && rate_limit.cookie_multiplier.is_finite()) {
+        return Err(invalid(key("cookie_multiplier"), "must be at least 1"));
+    }
+    if rate_limit.ipv4_prefix > 32 {
+        return Err(invalid(key("ipv4_prefix"), "must be at most 32"));
+    }
+    if rate_limit.ipv6_prefix > 128 {
+        return Err(invalid(key("ipv6_prefix"), "must be at most 128"));
+    }
+    positive(&key("max_clients"), rate_limit.max_entries)?;
+    Ok(ServerConfig {
+        max_udp_payload,
+        rate_limit,
+    })
+}
+
+fn positive(key: &str, n: usize) -> Result<usize, ConfigError> {
+    if n == 0 {
+        return Err(invalid(key, "must be at least 1"));
+    }
+    Ok(n)
+}
+
+fn listener_configs(raw: &RawServer) -> Result<(UdpConfig, TcpConfig), ConfigError> {
+    let du = UdpConfig::default();
+    let dt = TcpConfig::default();
+    let udp = UdpConfig {
+        max_inflight: positive(
+            "server.udp_max_inflight",
+            raw.udp_max_inflight.unwrap_or(du.max_inflight),
+        )?,
+    };
+    let tcp = TcpConfig {
+        idle_timeout: raw.tcp_idle_timeout.map_or(dt.idle_timeout, |d| d.0),
+        max_connections: positive(
+            "server.tcp_max_connections",
+            raw.tcp_max_connections.unwrap_or(dt.max_connections),
+        )?,
+        max_connections_per_client: positive(
+            "server.tcp_max_connections_per_client",
+            raw.tcp_max_connections_per_client
+                .unwrap_or(dt.max_connections_per_client),
+        )?,
+        max_inflight_per_connection: positive(
+            "server.tcp_max_inflight_per_connection",
+            raw.tcp_max_inflight_per_connection
+                .unwrap_or(dt.max_inflight_per_connection),
+        )?,
+    };
+    if tcp.idle_timeout.is_zero() {
+        return Err(invalid("server.tcp_idle_timeout", "must be positive"));
+    }
+    Ok((udp, tcp))
+}
+
+fn cookie_secret(s: &str) -> Result<[u8; 16], ConfigError> {
+    hex_decode(s)
+        .and_then(|b| <[u8; 16]>::try_from(b).ok())
+        .ok_or_else(|| invalid("server.cookies.secret", "must be 32 hex digits (16 bytes)"))
+}
+
+fn access_list(allow: Option<&[String]>) -> Result<AccessList, ConfigError> {
+    let key = "access.allow";
+    let Some(allow) = allow else {
+        return Ok(AccessList::default());
+    };
+    if allow.is_empty() {
+        return Err(invalid(
+            key,
+            format!(
+                "is empty, so every client would be refused (use \"{PRIVATE}\" for the default networks)"
+            ),
+        ));
+    }
+    let mut nets: Vec<Cidr> = Vec::new();
+    for s in allow {
+        if s == PRIVATE {
+            nets.extend(
+                DEFAULT_ALLOW
+                    .iter()
+                    .map(|d| d.parse::<Cidr>().expect("valid default")),
+            );
+            continue;
+        }
+        let cidr: Cidr = s.parse().map_err(|e| invalid(key, format!("{e}")))?;
+        nets.push(cidr);
+    }
+    let everything = nets.iter().any(|c| c.prefix() == 0);
+    if everything {
+        tracing::warn!(
+            "access.allow contains a /0: dnsink is an open resolver for that address family"
+        );
+    }
+    Ok(AccessList::new(nets))
+}
+
+fn ttl_secs(key: &str, d: Duration) -> Result<u32, ConfigError> {
+    u32::try_from(d.as_secs()).map_err(|_| invalid(key, "too large"))
+}
+
+fn overrides(raw: &RawOverrides) -> Result<OverrideSet, ConfigError> {
+    let default_ttl = match raw.ttl {
+        Some(d) => ttl_secs("overrides.ttl", d.0)?,
+        None => crate::overrides::DEFAULT_TTL,
+    };
+    let mut list = Vec::with_capacity(raw.names.len());
+    for (pattern, value) in &raw.names {
+        let key = format!("overrides.names.\"{pattern}\"");
+        let parsed: Pattern = pattern
+            .parse()
+            .map_err(|e| invalid(&key, format!("invalid pattern: {e}")))?;
+        let (records, ttl) = match value {
+            toml::Value::Table(t) => {
+                for k in t.keys() {
+                    if k != "records" && k != "ttl" {
+                        return Err(invalid(
+                            &key,
+                            format!("unknown key `{k}` (expected records, ttl)"),
+                        ));
+                    }
+                }
+                let records = t
+                    .get("records")
+                    .ok_or_else(|| invalid(&key, "missing `records`"))?;
+                let ttl = match t.get("ttl") {
+                    None => None,
+                    Some(v) => {
+                        let d: Dur = v.clone().try_into().map_err(|e: toml::de::Error| {
+                            invalid(format!("{key}.ttl"), e.message().to_string())
+                        })?;
+                        Some(ttl_secs(&key, d.0)?)
+                    }
+                };
+                (records, ttl)
+            }
+            v => (v, None),
+        };
+        let texts: Vec<&str> = match records {
+            toml::Value::String(s) => vec![s.as_str()],
+            toml::Value::Array(a) => a
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .ok_or_else(|| invalid(&key, "records must be strings"))
+                })
+                .collect::<Result<_, _>>()?,
+            _ => {
+                return Err(invalid(
+                    &key,
+                    "expected a record, a list of records, or a table",
+                ));
+            }
+        };
+        let action = if let [t] = texts.as_slice()
+            && t.eq_ignore_ascii_case("nxdomain")
+        {
+            Action::Nxdomain
+        } else {
+            let rdatas = texts
+                .iter()
+                .map(|t| parse_rdata(t).map_err(|e| invalid(&key, e.to_string())))
+                .collect::<Result<Vec<_>, _>>()?;
+            Action::Records(rdatas)
+        };
+        list.push(Override {
+            pattern: parsed,
+            action,
+            ttl,
+        });
+    }
+    OverrideSet::new(list, default_ttl).map_err(|e| invalid("overrides.names", e.to_string()))
+}
+
+/// A root trust anchor: `[. [ttl] [IN] DS] tag algorithm digest-type hex`.
+pub fn parse_trust_anchor(s: &str) -> Result<Ds, String> {
+    let mut f: Vec<&str> = s.split_whitespace().collect();
+    if let Some(pos) = f.iter().position(|t| t.eq_ignore_ascii_case("DS")) {
+        let prefix = &f[..pos];
+        match prefix.first() {
+            Some(&".") => {}
+            Some(owner) => return Err(format!("only root anchors are supported, not `{owner}`")),
+            None => return Err("missing owner before DS".into()),
+        }
+        let rest_ok = prefix[1..]
+            .iter()
+            .all(|t| t.eq_ignore_ascii_case("IN") || t.parse::<u32>().is_ok());
+        if !rest_ok {
+            return Err("expected `. [ttl] [IN] DS ...`".into());
+        }
+        f.drain(..=pos);
+    }
+    let [tag, alg, digest_type, hex @ ..] = f.as_slice() else {
+        return Err("expected `key-tag algorithm digest-type digest`".into());
+    };
+    let num = |t: &str, what: &str| t.parse::<u16>().map_err(|_| format!("bad {what} `{t}`"));
+    let digest = hex_decode(&hex.concat()).ok_or("digest is not hex")?;
+    if digest.is_empty() {
+        return Err("missing digest".into());
+    }
+    Ok(Ds {
+        key_tag: num(tag, "key tag")?,
+        algorithm: u8::try_from(num(alg, "algorithm")?).map_err(|_| "bad algorithm")?,
+        digest_type: u8::try_from(num(digest_type, "digest type")?)
+            .map_err(|_| "bad digest type")?,
+        digest: digest.into(),
+    })
+}
+
+fn recursor_config(raw: &RawConfig) -> Result<RecursorConfig, ConfigError> {
+    let d = RecursorConfig::default();
+    let r = &raw.recursor;
+    let dl = Limits::default();
+    let lim = |k: &str, v: Option<usize>, def: usize| {
+        positive(&format!("recursor.{k}"), v.unwrap_or(def))
+    };
+    let limits = Limits {
+        max_upstream_queries: lim(
+            "max_upstream_queries",
+            r.max_upstream_queries,
+            dl.max_upstream_queries,
+        )?,
+        max_referrals: lim("max_referrals", r.max_referrals, dl.max_referrals)?,
+        max_cname_chain: lim("max_cname_chain", r.max_cname_chain, dl.max_cname_chain)?,
+        max_ns_lookups_per_delegation: lim(
+            "max_ns_lookups_per_delegation",
+            r.max_ns_lookups_per_delegation,
+            dl.max_ns_lookups_per_delegation,
+        )?,
+        max_subresolution_depth: lim(
+            "max_subresolution_depth",
+            r.max_subresolution_depth,
+            dl.max_subresolution_depth,
+        )?,
+        max_servers_per_zone: lim(
+            "max_servers_per_zone",
+            r.max_servers_per_zone,
+            dl.max_servers_per_zone,
+        )?,
+        ..dl
+    };
+    let du = UpstreamConfig::default();
+    let upstream = UpstreamConfig {
+        udp_timeout: r.udp_timeout.map_or(du.udp_timeout, |d| d.0),
+        tcp_timeout: r.tcp_timeout.map_or(du.tcp_timeout, |d| d.0),
+        udp_attempts: lim("udp_attempts", r.udp_attempts, du.udp_attempts)?,
+        use_0x20: r.use_0x20.unwrap_or(du.use_0x20),
+        use_cookies: r.use_cookies.unwrap_or(du.use_cookies),
+        ..du
+    };
+    if upstream.udp_timeout.is_zero() || upstream.tcp_timeout.is_zero() {
+        return Err(invalid(
+            "recursor.udp_timeout/tcp_timeout",
+            "must be positive",
+        ));
+    }
+    let ipv4 = r.ipv4.unwrap_or(d.ipv4);
+    let ipv6 = r.ipv6.unwrap_or(d.ipv6);
+    if !ipv4 && !ipv6 {
+        return Err(invalid("recursor", "ipv4 and ipv6 can't both be off"));
+    }
+
+    let s = &raw.dnssec;
+    let trust_anchors = if s.validate.unwrap_or(true) {
+        match &s.trust_anchors {
+            None => root_trust_anchors(),
+            Some(list) if list.is_empty() => {
+                return Err(invalid(
+                    "dnssec.trust_anchors",
+                    "is empty; set dnssec.validate = false to turn validation off",
+                ));
+            }
+            Some(list) => list
+                .iter()
+                .map(|a| {
+                    parse_trust_anchor(a)
+                        .map_err(|e| invalid("dnssec.trust_anchors", format!("`{a}`: {e}")))
+                })
+                .collect::<Result<_, _>>()?,
+        }
+    } else {
+        Vec::new()
+    };
+    let dd = DnssecLimits::default();
+    let dlim =
+        |k: &str, v: Option<usize>, def: usize| positive(&format!("dnssec.{k}"), v.unwrap_or(def));
+    let dnssec_limits = DnssecLimits {
+        max_key_tag_collisions: dlim(
+            "max_key_tag_collisions",
+            s.max_key_tag_collisions,
+            dd.max_key_tag_collisions,
+        )?,
+        max_rrsigs_per_rrset: dlim(
+            "max_rrsigs_per_rrset",
+            s.max_rrsigs_per_rrset,
+            dd.max_rrsigs_per_rrset,
+        )?,
+        max_validations: dlim("max_validations", s.max_validations, dd.max_validations)?,
+        max_nsec3_hashes: dlim("max_nsec3_hashes", s.max_nsec3_hashes, dd.max_nsec3_hashes)?,
+        max_nsec3_iterations: s.max_nsec3_iterations.unwrap_or(dd.max_nsec3_iterations),
+    };
+
+    let c = &raw.cache;
+    let mut cache = d.cache.clone();
+    let mut infra_cache = d.infra_cache.clone();
+    let mem = |k: &str, v: Option<Size>, def: usize| -> Result<usize, ConfigError> {
+        let bytes = v.map_or(def as u64, |s| s.0);
+        if bytes < 64 << 10 {
+            return Err(invalid(format!("cache.{k}"), "must be at least 64KiB"));
+        }
+        usize::try_from(bytes).map_err(|_| invalid(format!("cache.{k}"), "too large"))
+    };
+    cache.max_bytes = mem("memory", c.memory, cache.max_bytes)?;
+    infra_cache.max_bytes = mem("infra_memory", c.infra_memory, infra_cache.max_bytes)?;
+    if let Some(t) = c.max_ttl {
+        cache.max_ttl = ttl_secs("cache.max_ttl", t.0)?;
+    }
+    if let Some(t) = c.max_negative_ttl {
+        cache.max_negative_ttl = ttl_secs("cache.max_negative_ttl", t.0)?;
+    }
+    if let Some(t) = c.min_ttl {
+        cache.min_ttl = ttl_secs("cache.min_ttl", t.0)?;
+    }
+    if cache.min_ttl > cache.max_ttl {
+        return Err(invalid("cache.min_ttl", "is larger than cache.max_ttl"));
+    }
+    infra_cache.max_ttl = infra_cache.max_ttl.max(cache.max_ttl);
+
+    Ok(RecursorConfig {
+        limits,
+        qname_minimisation: r.qname_minimisation.unwrap_or(d.qname_minimisation),
+        ipv4,
+        ipv6,
+        cache,
+        infra_cache,
+        upstream,
+        trust_anchors,
+        dnssec_limits,
+        ..d
+    })
+}
+
+/// A tag naming the validation setup the answers on disk were checked
+/// under. A store written under other anchors is discarded on open.
+fn validation_tag(anchors: &[Ds]) -> String {
+    let mut parts: Vec<String> = anchors
+        .iter()
+        .map(|d| {
+            let hex: String = d.digest.iter().map(|b| format!("{b:02x}")).collect();
+            format!("{} {} {} {hex}", d.key_tag, d.algorithm, d.digest_type)
+        })
+        .collect();
+    parts.sort();
+    if parts.is_empty() {
+        "validation off".into()
+    } else {
+        format!("anchors: {}", parts.join(", "))
+    }
+}
+
+fn store_configs(
+    raw: &RawCache,
+    recursor: &RecursorConfig,
+) -> Result<Option<(StoreConfig, StoreConfig)>, ConfigError> {
+    let Some(dir) = &raw.dir else {
+        if raw.disk.is_some() || raw.infra_disk.is_some() {
+            return Err(invalid("cache.disk", "needs cache.dir"));
+        }
+        return Ok(None);
+    };
+    let store =
+        |sub: &str, key: &str, size: Option<Size>, def: u64| -> Result<StoreConfig, ConfigError> {
+            let max_bytes = size.map_or(def, |s| s.0);
+            if max_bytes < 1 << 20 {
+                return Err(invalid(format!("cache.{key}"), "must be at least 1MiB"));
+            }
+            let base = StoreConfig::new(dir.join(sub));
+            Ok(StoreConfig {
+                max_bytes,
+                segment_bytes: base.segment_bytes.min(max_bytes / 8).max(64 << 10),
+                ..base
+            })
+        };
+    let mut answers = store("answers", "disk", raw.disk, 64 << 20)?;
+    answers.tag = Some(validation_tag(&recursor.trust_anchors));
+    let infra = store("infra", "infra_disk", raw.infra_disk, 16 << 20)?;
+    Ok(Some((answers, infra)))
+}
+
+/// Whether binding `addr` failed only because IPv6 isn't available on
+/// this host (then the default `[::]` listener is skipped, not fatal).
+pub fn family_unavailable(addr: &SocketAddr, err: &std::io::Error) -> bool {
+    const EAFNOSUPPORT: i32 = 97;
+    addr.ip().is_unspecified()
+        && matches!(addr.ip(), IpAddr::V6(_))
+        && (matches!(
+            err.kind(),
+            std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+        ) || err.raw_os_error() == Some(EAFNOSUPPORT))
+}

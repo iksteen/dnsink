@@ -5,10 +5,12 @@
 //! it has no records for gets NODATA, never an upstream answer.
 
 mod pattern;
+mod text;
 
 use std::collections::HashMap;
 
 pub use pattern::{Pattern, PatternError, Specificity, Token};
+pub use text::{RecordTextError, address, parse_rdata};
 use thiserror::Error;
 
 use crate::wire::{Class, Name, Question, RData, RType, Rcode, Record};
@@ -74,7 +76,25 @@ pub struct OverrideSet {
     default_ttl: u32,
 }
 
+impl std::fmt::Debug for OverrideSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OverrideSet")
+            .field("overrides", &self.entries.len())
+            .field("default_ttl", &self.default_ttl)
+            .finish()
+    }
+}
+
 impl OverrideSet {
+    /// The TTL of answers from overrides that don't set their own.
+    pub fn default_ttl(&self) -> u32 {
+        self.default_ttl
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     /// Compile overrides, given in config order.
     pub fn new(overrides: Vec<Override>, default_ttl: u32) -> Result<OverrideSet, OverrideError> {
         let mut set = OverrideSet {

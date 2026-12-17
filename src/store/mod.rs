@@ -54,6 +54,10 @@ pub struct StoreConfig {
     pub compact_interval: Duration,
     /// Segments with less than this share of live bytes are rewritten.
     pub compact_live_percent: u64,
+    /// Describes what the stored entries depend on (for answers: the
+    /// trust anchors they were validated under). Kept in a `TAG` file;
+    /// when it differs on open, the store starts empty.
+    pub tag: Option<String>,
 }
 
 impl StoreConfig {
@@ -66,6 +70,7 @@ impl StoreConfig {
             queue: 4096,
             compact_interval: Duration::from_secs(300),
             compact_live_percent: 50,
+            tag: None,
         }
     }
 }
@@ -153,6 +158,9 @@ impl Store {
     /// Blocking: call it from `spawn_blocking` (or before the runtime).
     pub fn open(cfg: StoreConfig, clock: SharedClock) -> io::Result<Arc<Store>> {
         fs::create_dir_all(&cfg.dir)?;
+        if let Some(tag) = &cfg.tag {
+            check_tag(&cfg.dir, tag)?;
+        }
         let mut ids: Vec<u32> = fs::read_dir(&cfg.dir)?
             .filter_map(|e| e.ok())
             .filter_map(|e| segment_id(&e.path()))
@@ -418,6 +426,26 @@ impl Drop for Store {
             let _ = handle.join();
         }
     }
+}
+
+/// Discard the store's segments if they were written under another tag.
+fn check_tag(dir: &Path, tag: &str) -> io::Result<()> {
+    let path = dir.join("TAG");
+    match fs::read_to_string(&path) {
+        Ok(old) if old == tag => return Ok(()),
+        Ok(_) => tracing::info!("{} changed: discarding the disk cache", path.display()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    for entry in fs::read_dir(dir)? {
+        let p = entry?.path();
+        if segment_id(&p).is_some() && segment::check_header(&fs::read(&p)?) == Header::Current {
+            fs::remove_file(&p)?;
+        }
+    }
+    let tmp = dir.join("TAG.tmp");
+    fs::write(&tmp, tag)?;
+    fs::rename(&tmp, &path)
 }
 
 fn new_segment(dir: &Path, id: u32) -> io::Result<Segment> {

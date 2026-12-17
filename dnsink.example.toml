@@ -1,0 +1,113 @@
+# dnsink configuration. Every setting is optional: the values shown in
+# comments are the defaults. Install as /etc/dnsink/dnsink.toml, or pass
+# `-c PATH`. Check a file with `dnsink -c PATH --check`.
+#
+# Durations: "500ms", "10s", "5m", "1h", "1d" or a number of seconds.
+# Sizes: "512KiB", "32MiB", "1GiB" or a number of bytes.
+#
+# dnsink reloads this file when it changes and on SIGHUP. [access],
+# [overrides], [server.rate_limit] and [server.cookies] take effect at
+# once; the rest needs a restart. A file with errors is logged and
+# ignored, and the running config stays.
+
+[server]
+# Addresses to serve plain DNS on (UDP and TCP).
+# listen = ["0.0.0.0:53", "[::]:53"]
+# Largest UDP response; bigger ones are truncated so the client retries
+# over TCP.
+# max_udp_payload = 1232
+# udp_max_inflight = 1024
+# tcp_idle_timeout = "10s"
+# tcp_max_connections = 256
+# tcp_max_connections_per_client = 16
+# tcp_max_inflight_per_connection = 32
+
+[server.rate_limit]
+# Responses per second per client, over UDP. Over the limit, every
+# `slip`-th response is sent truncated so real clients retry over TCP.
+# rate = 100
+# burst = 400
+# Group clients by prefix. On a LAN, single hosts are the right unit.
+# ipv4_prefix = 32
+# ipv6_prefix = 64
+# Clients with a valid DNS cookie get this many times the limit.
+# cookie_multiplier = 10
+# slip = 2
+# max_clients = 16384
+
+[server.cookies]
+# DNS cookie secret, 32 hex digits. Only needed when several instances
+# share one address; by default a random secret rotates by itself.
+# secret = "<output of: openssl rand -hex 16>"
+# rotate_every = "1d"
+
+[access]
+# Networks whose clients may use the resolver; everyone else is refused.
+# "private" stands for the default set: loopback, RFC 1918, IPv6 ULA and
+# link-local. 100.64.0.0/10 (carrier-grade NAT, Tailscale) is not in it.
+# allow = ["private"]
+# allow = ["private", "100.64.0.0/10"]
+
+[overrides]
+# TTL of override answers, kept short so clients notice changes quickly.
+# ttl = "5s"
+
+[overrides.names]
+# Name patterns with whole-label wildcards:
+#   *   exactly one label        ?   zero or one label
+#   **  one or more labels       ??  zero or more labels
+# The most specific match wins; ties go to the one listed first. An
+# override owns its names: types it has no records for get NODATA.
+#
+# "nas.home.lan" = "192.168.1.10"
+# "printer.home.lan" = ["192.168.1.20", "fd00::20"]
+# "git.home.lan" = "CNAME nas.home.lan"
+# "mail.home.lan" = ["MX 10 mx.home.lan", "TXT v=spf1 -all"]
+# "_sip._udp.home.lan" = "SRV 0 5 5060 pbx.home.lan"
+# "*.dev.home.lan" = "192.168.1.40"
+# "**.ads.example" = "nxdomain"
+# "tv.home.lan" = { records = ["192.168.1.30"], ttl = "1m" }
+
+[recursor]
+# qname_minimisation = true
+# Turn off a family your network can't reach.
+# ipv4 = true
+# ipv6 = true
+# Work limits per client query (defences against hostile servers).
+# max_upstream_queries = 96
+# max_referrals = 24
+# max_cname_chain = 12
+# max_ns_lookups_per_delegation = 4
+# max_subresolution_depth = 4
+# max_servers_per_zone = 6
+# udp_timeout = "1500ms"
+# tcp_timeout = "4s"
+# udp_attempts = 2
+# use_0x20 = true
+# use_cookies = true
+
+[dnssec]
+# validate = true
+# Root trust anchors as DS records. Default: the IANA root KSKs.
+# trust_anchors = [
+#   ". IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D",
+#   ". IN DS 38696 8 2 683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16",
+# ]
+# Work limits per client query (KeyTrap, NSEC3).
+# max_key_tag_collisions = 4
+# max_rrsigs_per_rrset = 8
+# max_validations = 64
+# max_nsec3_hashes = 64
+# NSEC3 chains with more iterations are treated as unsigned (RFC 9276).
+# max_nsec3_iterations = 50
+
+[cache]
+# memory = "32MiB"
+# infra_memory = "8MiB"
+# max_ttl = "1d"
+# max_negative_ttl = "1h"
+# min_ttl = "0s"
+# A directory makes the cache survive restarts and grow beyond memory.
+# dir = "/var/cache/dnsink"
+# disk = "64MiB"
+# infra_disk = "16MiB"

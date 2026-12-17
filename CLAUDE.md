@@ -19,11 +19,14 @@ Implementation follows the phased plan in `PLAN.md` (test-first, security featur
 
 ## Layout
 
-- `src/lib.rs` holds everything; `src/main.rs` only wires it together (allocator, logging, runtime). The crate is `#![forbid(unsafe_code)]`.
+- `src/lib.rs` holds everything; `src/main.rs` only wires it together (CLI, allocator, logging, runtime, listeners). The crate is `#![forbid(unsafe_code)]`.
+- `src/config/`: the TOML config. `RawConfig` mirrors the file (every key optional, `deny_unknown_fields` so typos are errors). `Config::build` validates it into the runtime config types, whose `Default` impls stay the only source of defaults. Errors name the key (`overrides.names."fo*o.lan": ...`). Override records are written as text (`overrides::parse_rdata`: a bare address or `TYPE rdata`), and `toml`'s `preserve_order` keeps file order for the last specificity tie-break. `dnsink.example.toml` documents every key; a test uncomments it and checks the documented defaults are the real ones.
+  - `reload.rs`: `Live` holds the running config. It reloads on SIGHUP and when the file's mtime or size changes (polled every 2 s). The ACL and overrides swap as one `Policy` snapshot (`arc_swap`), loaded once per query, so queries in flight keep theirs. The rate limiter is rebuilt only when its settings change. A changed cookie secret is rotated in (the old one stays valid); without a configured secret a random one rotates every `rotate_every`. `[server]` (except rate limits and cookies), `[recursor]`, `[dnssec]` and `[cache]` need a restart: a reload warns and keeps their running values. An invalid file is logged and ignored.
+  - The answer store's `TAG` file records the trust anchors (or "validation off"); a store written under others is discarded on open.
 - `src/wire/`: the DNS codec. `Reader` is a bounds-checked cursor over a whole message (compression pointers must point strictly backwards, at most 32 per name). `Message::parse` turns bytes into owned types. `MessageBuilder` serializes under a size limit: it compresses names, reserves room for the OPT record, sets TC when the question/answer/authority sections overflow, and supports checkpoint/rollback to drop whole RRsets. `Name` compares case-insensitively; use `eq_exact` for 0x20 checks.
 - `src/overrides/`: local overrides. `Pattern` parses and matches whole-label wildcards with a DP matcher (O(tokens × labels), no backtracking). `OverrideSet` indexes exact names in a hash map and wildcard patterns by their rightmost literal label, with each bucket pre-sorted by `Specificity`.
 - `src/clock.rs`: the `Clock` trait. Anything time-based (rate limits, cookies, TTLs) takes a `SharedClock`, so tests use `MockClock`.
-- `src/server/`: the client-facing side. `Handler::handle` is the pipeline shared by every transport: parse → cookies → rate limit (UDP only) → ACL → sanity checks → overrides (following CNAME overrides) → `Resolver` → response shaping. `Resolver` is the seam to the recursor; `ServFail` is a stub for tests. `udp.rs` and `tcp.rs` are thin listeners; `tcp::serve_connection` works on any `AsyncRead`/`AsyncWrite` pair so TLS can reuse it.
+- `src/server/`: the client-facing side. `Handler::handle` is the pipeline shared by every transport: parse → cookies → rate limit (UDP only) → ACL → sanity checks → overrides (following CNAME overrides) → `Resolver` → response shaping. `Resolver` is the seam to the recursor; `ServFail` is a stub for tests. `udp.rs` and `tcp.rs` are thin listeners, bound through `bind.rs` (IPv6 sockets are v6-only, so `0.0.0.0:53` and `[::]:53` coexist); `tcp::serve_connection` works on any `AsyncRead`/`AsyncWrite` pair so TLS can reuse it.
   - Responses to responses (QR=1) and unparseable headers are dropped silently; a parseable header with a broken body gets FORMERR.
   - `Resolution::extended_error` becomes an EDE option (RFC 8914) for EDNS clients.
   - Outsiders get REFUSED (subject to the rate limiter on UDP). ANY gets a synthesized RFC 8482 HINFO and never reaches the resolver.
@@ -69,14 +72,15 @@ Every parser of untrusted bytes needs a "never panics" proptest and a fuzz targe
 
 ```sh
 cargo build                      # debug build
-cargo run -- [listen-addr [cache-dir]]   # run the resolver (default 127.0.0.1:5353, memory-only cache)
+cargo run -- -c dev.toml          # run the resolver (no -c: /etc/dnsink/dnsink.toml, else defaults: port 53 on all addresses)
+cargo run -- -c dev.toml --check  # validate a config and exit
 cargo test                       # all tests
 cargo test <name_substring>      # tests whose path contains the substring
 cargo test -- --exact mod::test  # one exact test
 cargo clippy --all-targets -- -D warnings
 cargo fmt                        # format (cargo fmt --check in CI)
 ./ci.sh                          # fmt check + clippy -D warnings + tests; must pass before a phase is done
-cargo +nightly fuzz run parse_message -- -max_total_time=60   # needs cargo-fuzz; targets: parse_message, parse_name, dnssec, segment
+cargo +nightly fuzz run parse_message -- -max_total_time=60   # needs cargo-fuzz; targets: parse_message, parse_name, dnssec, segment, config
 cargo build --release --target x86_64-unknown-linux-musl   # static release build (ring's C via clang, see .cargo/config.toml)
 cargo build --release --target aarch64-unknown-linux-musl  # same, for ARM boards (needs an aarch64 linker)
 ```

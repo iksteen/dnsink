@@ -5,6 +5,7 @@
 //! overrides → resolver → response shaping (size limit, truncation).
 
 pub mod acl;
+pub mod bind;
 pub mod cookies;
 pub mod rrl;
 pub mod tcp;
@@ -15,6 +16,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use acl::AccessList;
+use arc_swap::ArcSwap;
 use cookies::{CookieCheck, CookieStatus, ServerCookies};
 use rrl::{RateLimitConfig, RateLimiter, Verdict};
 
@@ -135,12 +137,21 @@ const MAX_OVERRIDE_CNAMES: usize = 8;
 /// TTL of the synthesized RFC 8482 answer to ANY queries.
 const ANY_HINFO_TTL: u32 = 3600;
 
+/// Who may use the resolver and what it answers locally: swapped as one
+/// unit on reload, so a query never sees the ACL of one config and the
+/// overrides of another.
+pub struct Policy {
+    pub acl: AccessList,
+    pub overrides: Arc<OverrideSet>,
+}
+
 /// Handles one query from any transport.
 pub struct Handler<R> {
-    acl: AccessList,
-    overrides: Arc<OverrideSet>,
+    policy: ArcSwap<Policy>,
     cookies: ServerCookies,
-    rrl: RateLimiter,
+    rrl: ArcSwap<RateLimiter>,
+    rrl_config: std::sync::Mutex<RateLimitConfig>,
+    clock: SharedClock,
     resolver: R,
     max_udp_payload: u16,
 }
@@ -162,10 +173,11 @@ impl<R: Resolver> Handler<R> {
         clock: SharedClock,
     ) -> Handler<R> {
         Handler {
-            acl,
-            overrides,
+            policy: ArcSwap::from_pointee(Policy { acl, overrides }),
             cookies: ServerCookies::random(clock.clone()),
-            rrl: RateLimiter::new(cfg.rate_limit, clock),
+            rrl: ArcSwap::from_pointee(RateLimiter::new(cfg.rate_limit.clone(), clock.clone())),
+            rrl_config: std::sync::Mutex::new(cfg.rate_limit),
+            clock,
             resolver,
             max_udp_payload: cfg.max_udp_payload.max(512),
         }
@@ -173,6 +185,30 @@ impl<R: Resolver> Handler<R> {
 
     pub fn cookies(&self) -> &ServerCookies {
         &self.cookies
+    }
+
+    /// The current ACL and overrides.
+    pub fn policy(&self) -> Arc<Policy> {
+        self.policy.load_full()
+    }
+
+    /// Swap in a new ACL and override set. Queries already being handled
+    /// finish with the snapshot they started with.
+    pub fn set_policy(&self, policy: Policy) {
+        self.policy.store(Arc::new(policy));
+    }
+
+    /// Replace the rate limiter if its configuration changed (which resets
+    /// the per-client state). Returns whether it was replaced.
+    pub fn set_rate_limit(&self, cfg: RateLimitConfig) -> bool {
+        let mut current = self.rrl_config.lock().expect("rrl config lock");
+        if *current == cfg {
+            return false;
+        }
+        self.rrl
+            .store(Arc::new(RateLimiter::new(cfg.clone(), self.clock.clone())));
+        *current = cfg;
+        true
     }
 
     /// Process one query. `None` means send nothing.
@@ -191,6 +227,8 @@ impl<R: Resolver> Handler<R> {
             return None;
         }
 
+        // One snapshot for the whole query.
+        let policy = self.policy.load_full();
         let check = self.check_cookie(&req, client);
         let limit = match (transport, &req.edns) {
             (Transport::Stream, _) => MAX_MESSAGE_LEN,
@@ -216,7 +254,11 @@ impl<R: Resolver> Handler<R> {
         };
 
         if transport == Transport::Udp {
-            match self.rrl.check(client, check.status == CookieStatus::Valid) {
+            match self
+                .rrl
+                .load()
+                .check(client, check.status == CookieStatus::Valid)
+            {
                 Verdict::Allow => {}
                 Verdict::Slip => return Some(reply.truncated()),
                 Verdict::Drop => return None,
@@ -229,7 +271,7 @@ impl<R: Resolver> Handler<R> {
         if req.edns.as_ref().is_some_and(|e| e.version > 0) {
             return Some(reply.error(Rcode::BADVERS));
         }
-        if !self.acl.allows(client) {
+        if !policy.acl.allows(client) {
             return Some(reply.error(Rcode::REFUSED));
         }
         if req.header.opcode() != Opcode::QUERY {
@@ -249,7 +291,7 @@ impl<R: Resolver> Handler<R> {
             dnssec_ok: req.edns.as_ref().is_some_and(|e| e.dnssec_ok),
             checking_disabled: req.header.cd,
         };
-        let res = self.answer(q, opts).await;
+        let res = self.answer(&policy.overrides, q, opts).await;
         Some(reply.build(&res))
     }
 
@@ -269,7 +311,7 @@ impl<R: Resolver> Handler<R> {
         if header.qr {
             return None;
         }
-        if transport == Transport::Udp && self.rrl.check(client, false) == Verdict::Drop {
+        if transport == Transport::Udp && self.rrl.load().check(client, false) == Verdict::Drop {
             return None;
         }
         let header = Header {
@@ -284,7 +326,12 @@ impl<R: Resolver> Handler<R> {
     }
 
     /// Overrides first (following CNAME overrides), then the resolver.
-    async fn answer(&self, q: &Question, opts: ResolveOptions) -> Resolution {
+    async fn answer(
+        &self,
+        overrides: &OverrideSet,
+        q: &Question,
+        opts: ResolveOptions,
+    ) -> Resolution {
         let mut answers = Vec::new();
         let mut name = q.name.clone();
         for _ in 0..=MAX_OVERRIDE_CNAMES {
@@ -293,7 +340,7 @@ impl<R: Resolver> Handler<R> {
                 qtype: q.qtype,
                 qclass: q.qclass,
             };
-            let Some(ov) = self.overrides.answer(&current) else {
+            let Some(ov) = overrides.answer(&current) else {
                 if answers.is_empty() && q.qtype == RType::ANY {
                     return any_hinfo(&q.name);
                 }

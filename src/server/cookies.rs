@@ -89,6 +89,21 @@ impl ServerCookies {
         ServerCookies::new(secret, clock)
     }
 
+    /// Use `secret` from now on and forget any earlier one (at startup,
+    /// when the configured secret replaces the random initial one).
+    pub fn reset(&self, secret: [u8; 16]) {
+        let mut s = self.secrets.write().expect("cookie secrets lock");
+        *s = Secrets {
+            current: secret,
+            previous: None,
+        };
+    }
+
+    /// The secret cookies are issued with.
+    pub fn current_secret(&self) -> [u8; 16] {
+        self.secrets.read().expect("cookie secrets lock").current
+    }
+
     /// Start issuing cookies with `secret`; the old one stays accepted until
     /// the next rotation.
     pub fn rotate(&self, secret: [u8; 16]) {
