@@ -3,6 +3,7 @@
 
 pub mod cache;
 pub mod clock;
+pub mod dnssec;
 pub mod overrides;
 pub mod recursor;
 pub mod server;

@@ -2,7 +2,10 @@
 
 use std::net::SocketAddr;
 
+use super::sign::Signed;
 use super::{Behavior, SimNetwork, reply_to};
+use crate::dnssec::denial::nsec3_hash;
+use crate::dnssec::encoding::base32hex_decode;
 use crate::wire::rdata::{Mx, Soa};
 use crate::wire::{Class, Message, Name, RData, RType, Rcode, Record};
 
@@ -11,6 +14,9 @@ use crate::wire::{Class, Message, Name, RData, RType, Rcode, Record};
 pub struct Zone {
     pub origin: Name,
     pub records: Vec<Record>,
+    /// Set by [`Zone::sign`]; answers to DO queries then carry RRSIGs and
+    /// denial proofs.
+    pub signed: Option<Signed>,
 }
 
 /// Parse `name ttl TYPE rdata...` lines (absolute names, `;` comments).
@@ -82,7 +88,11 @@ impl Zone {
                 })),
             });
         }
-        Zone { origin, records }
+        Zone {
+            origin,
+            records,
+            signed: None,
+        }
     }
 
     fn rrset(&self, name: &Name, rtype: RType) -> Vec<Record> {
@@ -123,6 +133,7 @@ impl Zone {
             r.header.rcode = Rcode::REFUSED.0 as u8;
             return r;
         }
+        let dnssec = self.signed.is_some() && query.edns.as_ref().is_some_and(|e| e.dnssec_ok);
         if let Some(cut) = self.cut(&q.name, q.qtype) {
             r.header.aa = false;
             let ns = self.rrset(&cut, RType::NS);
@@ -133,6 +144,15 @@ impl Zone {
                 }
             }
             r.authorities = ns;
+            if dnssec {
+                let ds = self.rrset(&cut, RType::DS);
+                if ds.is_empty() {
+                    r.authorities.extend(self.nodata_proof(&cut, RType::DS));
+                } else {
+                    r.authorities.extend(ds);
+                    r.authorities.extend(self.sigs(&cut, RType::DS));
+                }
+            }
             return r;
         }
         let mut cur = q.name.clone();
@@ -149,6 +169,9 @@ impl Zone {
                     }
                 }
                 r.answers.extend(data);
+                if dnssec {
+                    r.answers.extend(self.sigs(&cur, q.qtype));
+                }
                 return r;
             }
             if q.qtype != RType::CNAME
@@ -159,6 +182,9 @@ impl Zone {
                 };
                 let target = target.clone();
                 r.answers.push(cname);
+                if dnssec {
+                    r.answers.extend(self.sigs(&cur, RType::CNAME));
+                }
                 if !target.is_subdomain_of(&self.origin) {
                     return r;
                 }
@@ -175,26 +201,232 @@ impl Zone {
                 let keep = cur.label_count() - dname.name.label_count();
                 let prefix: Vec<&[u8]> = cur.labels().take(keep).collect();
                 let new = Name::from_labels(prefix.into_iter().chain(target.labels())).unwrap();
+                r.answers.push(dname.clone());
+                if dnssec {
+                    r.answers.extend(self.sigs(&dname.name, RType::DNAME));
+                }
                 r.answers.push(Record {
                     name: cur.clone(),
                     class: Class::IN,
                     ttl: dname.ttl,
                     rdata: RData::Cname(new.clone()),
                 });
-                r.answers.insert(r.answers.len() - 1, dname);
                 if !new.is_subdomain_of(&self.origin) {
                     return r;
                 }
                 cur = new;
                 continue;
             }
+            // Wildcard synthesis (RFC 4592) below the closest encloser.
+            if !self.exists(&cur)
+                && let Some(ce) = self.closest_encloser(&cur)
+                && let Some(wildcard) = wildcard_of(&ce)
+                && self.records.iter().any(|rec| rec.name == wildcard)
+            {
+                let data = self.rrset(&wildcard, q.qtype);
+                if data.is_empty() {
+                    r.authorities = self.soa();
+                    if dnssec {
+                        r.authorities.extend(self.sigs(&self.origin, RType::SOA));
+                        r.authorities
+                            .extend(self.wildcard_nodata_proof(&cur, &ce, &wildcard));
+                    }
+                    return r;
+                }
+                r.answers.extend(data.into_iter().map(|rec| Record {
+                    name: cur.clone(),
+                    ..rec
+                }));
+                if dnssec {
+                    r.answers
+                        .extend(self.sigs(&wildcard, q.qtype).into_iter().map(|rec| Record {
+                            name: cur.clone(),
+                            ..rec
+                        }));
+                    r.authorities.extend(self.wildcard_answer_proof(&cur, &ce));
+                }
+                return r;
+            }
             break;
         }
-        if !self.exists(&cur) {
+        let nxdomain = !self.exists(&cur);
+        if nxdomain {
             r.header.rcode = Rcode::NXDOMAIN.0 as u8;
         }
         r.authorities = self.soa();
+        if dnssec {
+            r.authorities.extend(self.sigs(&self.origin, RType::SOA));
+            if nxdomain {
+                r.authorities.extend(self.nxdomain_proof(&cur));
+            } else {
+                r.authorities.extend(self.nodata_proof(&cur, q.qtype));
+            }
+        }
         r
+    }
+
+    /// RRSIGs at `owner` covering `rtype`.
+    pub fn sigs(&self, owner: &Name, rtype: RType) -> Vec<Record> {
+        self.records
+            .iter()
+            .filter(|r| {
+                r.name == *owner && matches!(&r.rdata, RData::Rrsig(s) if s.type_covered == rtype)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The deepest existing strict ancestor of `name` inside the zone.
+    fn closest_encloser(&self, name: &Name) -> Option<Name> {
+        (self.origin.label_count()..name.label_count())
+            .rev()
+            .map(|k| name.suffix(k).unwrap())
+            .find(|anc| self.exists(anc))
+    }
+
+    fn nsec3_params(&self) -> Option<&(Vec<u8>, u16)> {
+        self.signed.as_ref().and_then(|s| s.nsec3.as_ref())
+    }
+
+    /// A denial record (with its signatures) matching or covering `name`.
+    fn denial_record(&self, name: &Name, matching: bool) -> Vec<Record> {
+        let found = match self.nsec3_params() {
+            None => self.records.iter().find(|r| match &r.rdata {
+                RData::Nsec(n) => {
+                    if matching {
+                        r.name == *name
+                    } else {
+                        r.name != *name && covers_name(&r.name, &n.next, name)
+                    }
+                }
+                _ => false,
+            }),
+            Some((salt, iterations)) => {
+                let hash = nsec3_hash(name, salt, *iterations);
+                self.records.iter().find(|r| match &r.rdata {
+                    RData::Nsec3(n) => {
+                        let Some(owner) = r.name.labels().next().and_then(base32hex_decode) else {
+                            return false;
+                        };
+                        if matching {
+                            owner == hash
+                        } else {
+                            let next = &n.next_hashed[..];
+                            let h = &hash[..];
+                            if owner.as_slice() < next {
+                                owner.as_slice() < h && h < next
+                            } else {
+                                owner.as_slice() < h || h < next
+                            }
+                        }
+                    }
+                    _ => false,
+                })
+            }
+        };
+        let Some(rec) = found.cloned() else {
+            return Vec::new();
+        };
+        let mut out = self.sigs(&rec.name, rec.rtype());
+        out.insert(0, rec);
+        out
+    }
+
+    /// NSEC3 closest encloser: the deepest ancestor with a matching NSEC3.
+    fn nsec3_encloser(&self, name: &Name) -> Option<Name> {
+        (self.origin.label_count()..name.label_count())
+            .rev()
+            .map(|k| name.suffix(k).unwrap())
+            .find(|anc| !self.denial_record(anc, true).is_empty())
+    }
+
+    fn proof(&self, parts: Vec<Vec<Record>>) -> Vec<Record> {
+        let mut out: Vec<Record> = Vec::new();
+        for rec in parts.into_iter().flatten() {
+            if !out.contains(&rec) {
+                out.push(rec);
+            }
+        }
+        out
+    }
+
+    fn nxdomain_proof(&self, name: &Name) -> Vec<Record> {
+        if self.nsec3_params().is_some() {
+            let Some(ce) = self.nsec3_encloser(name) else {
+                return Vec::new();
+            };
+            let nc = name.suffix(ce.label_count() + 1).unwrap();
+            let wildcard = wildcard_of(&ce).unwrap();
+            return self.proof(vec![
+                self.denial_record(&ce, true),
+                self.denial_record(&nc, false),
+                self.denial_record(&wildcard, false),
+            ]);
+        }
+        let ce = self
+            .closest_encloser(name)
+            .unwrap_or_else(|| self.origin.clone());
+        let wildcard = wildcard_of(&ce).unwrap();
+        self.proof(vec![
+            self.denial_record(name, false),
+            self.denial_record(&wildcard, false),
+        ])
+    }
+
+    fn nodata_proof(&self, name: &Name, _qtype: RType) -> Vec<Record> {
+        let matching = self.denial_record(name, true);
+        if !matching.is_empty() {
+            return matching;
+        }
+        if self.nsec3_params().is_some() {
+            // Opt-out: closest encloser proof, next closer covered.
+            let Some(ce) = self.nsec3_encloser(name) else {
+                return Vec::new();
+            };
+            let nc = name.suffix(ce.label_count() + 1).unwrap();
+            return self.proof(vec![
+                self.denial_record(&ce, true),
+                self.denial_record(&nc, false),
+            ]);
+        }
+        // Empty non-terminal: the covering NSEC's next name is below it.
+        self.denial_record(name, false)
+    }
+
+    fn wildcard_answer_proof(&self, name: &Name, ce: &Name) -> Vec<Record> {
+        if self.nsec3_params().is_some() {
+            let nc = name.suffix(ce.label_count() + 1).unwrap();
+            return self.denial_record(&nc, false);
+        }
+        self.denial_record(name, false)
+    }
+
+    fn wildcard_nodata_proof(&self, name: &Name, ce: &Name, wildcard: &Name) -> Vec<Record> {
+        if self.nsec3_params().is_some() {
+            let nc = name.suffix(ce.label_count() + 1).unwrap();
+            return self.proof(vec![
+                self.denial_record(ce, true),
+                self.denial_record(&nc, false),
+                self.denial_record(wildcard, true),
+            ]);
+        }
+        self.proof(vec![
+            self.denial_record(name, false),
+            self.denial_record(wildcard, true),
+        ])
+    }
+}
+
+fn wildcard_of(name: &Name) -> Option<Name> {
+    Name::from_labels(std::iter::once(&b"*"[..]).chain(name.labels())).ok()
+}
+
+fn covers_name(owner: &Name, next: &Name, name: &Name) -> bool {
+    use std::cmp::Ordering::Less;
+    if owner.canonical_cmp(next) == Less {
+        owner.canonical_cmp(name) == Less && name.canonical_cmp(next) == Less
+    } else {
+        owner.canonical_cmp(name) == Less || name.canonical_cmp(next) == Less
     }
 }
 

@@ -24,3 +24,10 @@ path = "fuzz_targets/parse_name.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "dnssec"
+path = "fuzz_targets/dnssec.rs"
+test = false
+doc = false
+bench = false

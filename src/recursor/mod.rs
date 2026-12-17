@@ -9,16 +9,19 @@
 //! never served to clients as an answer.
 
 mod classify;
+#[cfg(test)]
+mod dnssec_tests;
 mod hints;
 #[cfg(test)]
 mod tests;
+mod validate;
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rand::RngExt;
@@ -29,9 +32,11 @@ pub use hints::root_hints;
 
 use crate::cache::{Cache, CacheConfig, Validation};
 use crate::clock::SharedClock;
-use crate::server::{Resolution, ResolveOptions, Resolver};
+use crate::dnssec::{Budget, DnssecLimits, Ede, root_trust_anchors};
+use crate::server::{ExtendedError, Resolution, ResolveOptions, Resolver};
 use crate::upstream::net::Network;
 use crate::upstream::{QueryOptions, UpstreamClient, UpstreamConfig, UpstreamError};
+use crate::wire::rdata::Ds;
 use crate::wire::{Class, Name, Question, RData, RType, Rcode, Record};
 
 /// Work limits per client query. All of it together, including nested
@@ -57,7 +62,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Limits {
         Limits {
-            max_upstream_queries: 64,
+            max_upstream_queries: 96,
             max_referrals: 24,
             max_cname_chain: 12,
             max_ns_lookups_per_delegation: 4,
@@ -81,6 +86,10 @@ pub struct RecursorConfig {
     /// Delegations and glue.
     pub infra_cache: CacheConfig,
     pub upstream: UpstreamConfig,
+    /// DS records anchoring DNSSEC validation at the root. Empty turns
+    /// validation off.
+    pub trust_anchors: Vec<Ds>,
+    pub dnssec_limits: DnssecLimits,
 }
 
 impl Default for RecursorConfig {
@@ -98,6 +107,8 @@ impl Default for RecursorConfig {
                 ..CacheConfig::default()
             },
             upstream: UpstreamConfig::default(),
+            trust_anchors: root_trust_anchors(),
+            dnssec_limits: DnssecLimits::default(),
         }
     }
 }
@@ -122,6 +133,10 @@ struct Ctx {
     depth: usize,
     /// (name, type) pairs currently being resolved, for cycle detection.
     stack: Vec<(Name, RType)>,
+    /// DNSSEC validation work left.
+    budget: Budget,
+    /// Stop following a chain once it is bogus (the client didn't set CD).
+    stop_on_bogus: bool,
 }
 
 /// Where to send queries for a zone.
@@ -138,7 +153,7 @@ impl Delegation {
     }
 }
 
-type FlightKey = (Name, RType, bool);
+type FlightKey = (Name, RType, bool, bool);
 
 /// Consecutive failures in one address family after which its unknown
 /// servers rank behind known ones (a broken IPv6 route, for example).
@@ -158,6 +173,9 @@ pub struct Recursor<N> {
     family_failures: [AtomicU32; 2],
     /// Whether the family has ever produced an answer.
     family_works: [AtomicBool; 2],
+    clock: SharedClock,
+    /// Signature verifications performed, in total.
+    signature_checks: AtomicU64,
 }
 
 type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -224,10 +242,12 @@ impl<N: Network> Recursor<N> {
         Recursor {
             upstream: UpstreamClient::new(net, cfg.upstream.clone()),
             cache: Cache::new(cfg.cache.clone(), clock.clone()),
-            infra: Cache::new(cfg.infra_cache.clone(), clock),
+            infra: Cache::new(cfg.infra_cache.clone(), clock.clone()),
             inflight: Mutex::new(HashMap::new()),
             family_failures: [AtomicU32::new(0), AtomicU32::new(0)],
             family_works: [AtomicBool::new(false), AtomicBool::new(false)],
+            clock,
+            signature_checks: AtomicU64::new(0),
             cfg,
         }
     }
@@ -238,6 +258,11 @@ impl<N: Network> Recursor<N> {
 
     pub fn infra_cache(&self) -> &Cache {
         &self.infra
+    }
+
+    /// DNSSEC signature verifications performed so far.
+    pub fn signature_checks(&self) -> u64 {
+        self.signature_checks.load(Ordering::Relaxed)
     }
 
     fn family_ok(&self, ip: &IpAddr) -> bool {
@@ -600,14 +625,15 @@ impl<N: Network> Recursor<N> {
                     reveal += 1;
                     steps += 1;
                 }
-                Classified::Answer(step) | Classified::Negative(step) => {
+                Classified::Answer(mut step) | Classified::Negative(mut step) => {
+                    self.validate_step(name, qtype, &mut step, ctx).await?;
                     self.cache.insert(
                         name,
                         qtype,
                         Class::IN,
                         step.rcode,
                         [&step.answers, &step.authorities, &[]],
-                        Validation::Indeterminate,
+                        step.validation,
                     );
                     return Ok(step);
                 }
@@ -616,29 +642,36 @@ impl<N: Network> Recursor<N> {
         }
     }
 
-    /// Resolve a single name: from the cache, or iteratively.
-    async fn resolve_one(&self, name: &Name, qtype: RType, ctx: &mut Ctx) -> Result<Step, Fail> {
-        let key = (name.to_lowercase(), qtype);
-        if ctx.stack.contains(&key) {
-            return Err(Fail::Cycle);
-        }
-        if let Some(d) = self.cache.lookup(name, qtype, Class::IN, true) {
-            let next = if d.rcode != Rcode::NOERROR || has_soa(&d.authorities) {
-                None
-            } else {
-                chain_end(name, qtype, &d.answers)
-            };
-            return Ok(Step {
-                rcode: d.rcode,
-                answers: d.answers,
-                authorities: d.authorities,
-                next,
-            });
-        }
-        ctx.stack.push(key);
-        let res = self.iterate(name, qtype, ctx).await;
-        ctx.stack.pop();
-        res
+    /// Resolve a single name: from the cache, or iteratively (validated).
+    fn resolve_one<'a>(
+        &'a self,
+        name: &'a Name,
+        qtype: RType,
+        ctx: &'a mut Ctx,
+    ) -> BoxFut<'a, Result<Step, Fail>> {
+        Box::pin(async move {
+            let key = (name.to_lowercase(), qtype);
+            if ctx.stack.contains(&key) {
+                return Err(Fail::Cycle);
+            }
+            if let Some(d) = self.cache.lookup(name, qtype, Class::IN, true) {
+                let next = if d.rcode != Rcode::NOERROR || has_soa(&d.authorities) {
+                    None
+                } else {
+                    chain_end(name, qtype, &d.answers)
+                };
+                let mut step = Step::new(d.rcode, d.answers, d.authorities, next, &Name::root());
+                step.validation = d.validation;
+                if d.validation == Validation::Bogus {
+                    step.ede = Some(Ede::Bogus);
+                }
+                return Ok(step);
+            }
+            ctx.stack.push(key);
+            let res = self.iterate(name, qtype, ctx).await;
+            ctx.stack.pop();
+            res
+        })
     }
 
     /// Resolve a name, following CNAME/DNAME chains across zones.
@@ -653,26 +686,32 @@ impl<N: Network> Recursor<N> {
             let mut answers: Vec<Record> = Vec::new();
             let mut cur = name.clone();
             let mut seen: Vec<Name> = Vec::new();
+            let mut validation = Validation::Secure;
+            let mut ede = None;
             loop {
                 if seen.contains(&cur) {
                     return Err(Fail::Loop);
                 }
                 seen.push(cur.clone());
                 let step = self.resolve_one(&cur, qtype, ctx).await?;
+                validation = worst(validation, step.validation);
+                if ede.is_none() {
+                    ede = step.ede;
+                }
                 answers.extend(step.answers);
                 let hops = answers.iter().filter(|r| r.rtype() == RType::CNAME).count();
                 if hops > limits.max_cname_chain {
                     return Err(Fail::ChainTooLong);
                 }
+                let stop = validation == Validation::Bogus && ctx.stop_on_bogus;
                 match step.next {
-                    Some(next) => cur = next,
-                    None => {
-                        return Ok(Step {
-                            rcode: step.rcode,
-                            answers,
-                            authorities: step.authorities,
-                            next: None,
-                        });
+                    Some(next) if !stop => cur = next,
+                    _ => {
+                        let mut out =
+                            Step::new(step.rcode, answers, step.authorities, None, &step.zone);
+                        out.validation = validation;
+                        out.ede = ede;
+                        return Ok(out);
                     }
                 }
             }
@@ -684,25 +723,41 @@ impl<N: Network> Recursor<N> {
             queries_left: self.cfg.limits.max_upstream_queries,
             depth: 0,
             stack: Vec::new(),
+            budget: Budget::new(&self.cfg.dnssec_limits),
+            stop_on_bogus: !opts.checking_disabled,
         };
-        let step = match self.resolve_chain(&q.name, q.qtype, &mut ctx).await {
+        let result = self.resolve_chain(&q.name, q.qtype, &mut ctx).await;
+        self.signature_checks
+            .fetch_add(ctx.budget.validations_done as u64, Ordering::Relaxed);
+        let step = match result {
             Ok(step) => step,
             Err(e) => {
                 tracing::debug!(name = %q.name, qtype = %q.qtype, "resolution failed: {e:?}");
                 return Resolution::rcode(Rcode::SERVFAIL);
             }
         };
+        if step.validation == Validation::Bogus && !opts.checking_disabled {
+            let ede = step.ede.unwrap_or(Ede::Bogus);
+            let mut res = Resolution::rcode(Rcode::SERVFAIL);
+            res.extended_error = Some(ExtendedError {
+                code: ede.code(),
+                text: ede.text(),
+            });
+            return res;
+        }
         let negative = step.rcode != Rcode::NOERROR || has_soa(&step.authorities);
         let mut res = Resolution {
             rcode: step.rcode,
             answers: step.answers,
-            authorities: if negative {
+            // Positive answers carry only wildcard proofs: for DO clients.
+            authorities: if negative || opts.dnssec_ok {
                 step.authorities
             } else {
                 Vec::new()
             },
             additionals: Vec::new(),
-            authenticated: false,
+            authenticated: step.validation == Validation::Secure,
+            extended_error: None,
         };
         if !opts.dnssec_ok {
             let keep = |r: &Record| !is_dnssec_type(r.rtype()) || r.rtype() == q.qtype;
@@ -711,6 +766,17 @@ impl<N: Network> Recursor<N> {
         }
         res
     }
+}
+
+/// The weaker of two validation states (bogus is the weakest).
+fn worst(a: Validation, b: Validation) -> Validation {
+    let rank = |v: Validation| match v {
+        Validation::Secure => 0,
+        Validation::Indeterminate => 1,
+        Validation::Insecure => 2,
+        Validation::Bogus => 3,
+    };
+    if rank(a) >= rank(b) { a } else { b }
 }
 
 /// Give records owned by the question name the client's spelling.
@@ -729,7 +795,12 @@ impl<N: Network> Resolver for Recursor<N> {
             return Resolution::rcode(Rcode::REFUSED);
         }
         // Identical concurrent queries share one resolution.
-        let key = (q.name.to_lowercase(), q.qtype, opts.dnssec_ok);
+        let key = (
+            q.name.to_lowercase(),
+            q.qtype,
+            opts.dnssec_ok,
+            opts.checking_disabled,
+        );
         let waiter = {
             let mut map = self.inflight.lock().expect("inflight lock");
             match map.get(&key) {

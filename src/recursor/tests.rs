@@ -98,6 +98,8 @@ fn config() -> RecursorConfig {
     RecursorConfig {
         root_hints: vec![(n("a.root.test"), ROOT.parse().unwrap())],
         ipv6: false,
+        // Unsigned world: validation off (see dnssec_tests for signed ones).
+        trust_anchors: Vec::new(),
         ..RecursorConfig::default()
     }
 }

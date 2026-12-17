@@ -6,8 +6,10 @@
 //! tokio time (`#[tokio::test(start_paused = true)]`) to make timeouts
 //! instant and deterministic.
 
+mod sign;
 mod zone;
 
+pub use sign::{DenialKind, SignOptions, Signed, SigningKey, make_rrsig};
 pub use zone::{Zone, parse_records};
 
 use std::collections::{HashMap, HashSet};

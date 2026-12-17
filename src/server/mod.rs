@@ -49,6 +49,28 @@ pub struct Resolution {
     pub additionals: Vec<Record>,
     /// Every record was DNSSEC-validated as secure.
     pub authenticated: bool,
+    /// Sent to EDNS clients as an Extended DNS Error (RFC 8914).
+    pub extended_error: Option<ExtendedError>,
+}
+
+/// An Extended DNS Error: INFO-CODE and a short explanation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtendedError {
+    pub code: u16,
+    pub text: &'static str,
+}
+
+impl ExtendedError {
+    pub const OPTION: u16 = 15;
+
+    fn option(&self) -> EdnsOption {
+        let mut data = self.code.to_be_bytes().to_vec();
+        data.extend_from_slice(self.text.as_bytes());
+        EdnsOption {
+            code: Self::OPTION,
+            data: data.into(),
+        }
+    }
 }
 
 impl Resolution {
@@ -59,6 +81,7 @@ impl Resolution {
             authorities: Vec::new(),
             additionals: Vec::new(),
             authenticated: false,
+            extended_error: None,
         }
     }
 }
@@ -331,7 +354,14 @@ impl Reply<'_> {
     }
 
     fn builder(&self, rcode: Rcode) -> Option<MessageBuilder> {
+        self.builder_with(rcode, None)
+    }
+
+    fn builder_with(&self, rcode: Rcode, ede: Option<&ExtendedError>) -> Option<MessageBuilder> {
         let mut edns = self.edns.clone();
+        if let (Some(e), Some(ede)) = (edns.as_mut(), ede) {
+            e.options.push(ede.option());
+        }
         if rcode.0 > 0xf {
             // Extended rcodes only exist with EDNS.
             edns.as_mut()?.ext_rcode = (rcode.0 >> 4) as u8;
@@ -364,7 +394,7 @@ impl Reply<'_> {
     }
 
     fn build(&self, res: &Resolution) -> Vec<u8> {
-        let Some(mut b) = self.builder(res.rcode) else {
+        let Some(mut b) = self.builder_with(res.rcode, res.extended_error.as_ref()) else {
             return self.error(Rcode::SERVFAIL);
         };
         let dnssec_ok = self.req.edns.as_ref().is_some_and(|e| e.dnssec_ok);
@@ -550,6 +580,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(Message::parse(&r).unwrap().rcode(), Rcode::SERVFAIL);
+    }
+
+    /// Answers every question as DNSSEC-bogus.
+    struct Bogus;
+
+    impl Resolver for Bogus {
+        async fn resolve(&self, _: &Question, _: ResolveOptions) -> Resolution {
+            let mut res = Resolution::rcode(Rcode::SERVFAIL);
+            res.extended_error = Some(ExtendedError {
+                code: 7,
+                text: "signature expired",
+            });
+            res
+        }
+    }
+
+    #[tokio::test]
+    async fn extended_dns_errors_reach_edns_clients() {
+        let h = Handler::new(
+            ServerConfig::default(),
+            AccessList::default(),
+            overrides(),
+            Bogus,
+            MockClock::new(0),
+        );
+        let q = query("example.com", RType::A, Some(Edns::default()));
+        let r = Message::parse(&h.handle(&q, ip(LAN), Transport::Udp).await.unwrap()).unwrap();
+        assert_eq!(r.rcode(), Rcode::SERVFAIL);
+        let ede = r
+            .edns
+            .unwrap()
+            .option(ExtendedError::OPTION)
+            .unwrap()
+            .to_vec();
+        assert_eq!(&ede[..2], &7u16.to_be_bytes());
+        assert_eq!(&ede[2..], b"signature expired");
+        // Without EDNS there is nowhere to put it.
+        let q = query("example.com", RType::A, None);
+        let r = Message::parse(&h.handle(&q, ip(LAN), Transport::Udp).await.unwrap()).unwrap();
+        assert_eq!(r.rcode(), Rcode::SERVFAIL);
+        assert!(r.edns.is_none());
     }
 
     #[tokio::test]

@@ -25,6 +25,7 @@ Implementation follows the phased plan in `PLAN.md` (test-first, security featur
 - `src/clock.rs`: the `Clock` trait. Anything time-based (rate limits, cookies, TTLs) takes a `SharedClock`, so tests use `MockClock`.
 - `src/server/`: the client-facing side. `Handler::handle` is the pipeline shared by every transport: parse → cookies → rate limit (UDP only) → ACL → sanity checks → overrides (following CNAME overrides) → `Resolver` → response shaping. `Resolver` is the seam to the recursor; `ServFail` is a stub for tests. `udp.rs` and `tcp.rs` are thin listeners; `tcp::serve_connection` works on any `AsyncRead`/`AsyncWrite` pair so TLS can reuse it.
   - Responses to responses (QR=1) and unparseable headers are dropped silently; a parseable header with a broken body gets FORMERR.
+  - `Resolution::extended_error` becomes an EDE option (RFC 8914) for EDNS clients.
   - Outsiders get REFUSED (subject to the rate limiter on UDP). ANY gets a synthesized RFC 8482 HINFO and never reaches the resolver.
   - A response that overflows the size limit is sent empty with TC set, not partially filled.
   - The rate limiter tracks single hosts by default (`/32`, `/64`), not `/24`: on a LAN a whole office shares one `/24`. Clients with a valid server cookie get a separate bucket with a 10× larger limit.
@@ -34,6 +35,14 @@ Implementation follows the phased plan in `PLAN.md` (test-first, security featur
 - `src/cache/`: the in-memory response cache. `entry.rs` is the compact encoding shared with the future disk store: one `Box<[u8]>` of length-prefixed wire records per cached response, owner elided when it equals the query name, `u16` section offsets, bitflags for negative/validation state. Record TTLs are capped to the entry lifetime at encode time and counted down at decode time. `mod.rs` shards entries into slot vectors indexed by a `hashbrown::HashTable<u32>` (one copy of each key), hashed with randomly keyed SipHash, evicted with CLOCK under a byte budget (default 32 MiB). Cache time is monotonic seconds, never wall time.
   - Negative answers are cached for min(SOA TTL, SOA MINIMUM), capped at 1 h, and not at all without a SOA. Bogus answers live at most 60 s. SERVFAIL is never cached.
   - `tests/cache_size.rs` counts real heap bytes per entry with a counting allocator on the Cloudflare benchmark mix and fails above 420 bytes (currently about 260). Keep it the only test in that file.
+- `src/dnssec/`: pure validation primitives over parsed records (crypto via ring, no I/O).
+  - `crypto.rs`: RSA (1024–8192 bits), ECDSA P-256/P-384 and Ed25519, plus key tags and DS digests. Any other algorithm, digest type or key size counts as unsupported, which makes the zone insecure, never bogus.
+  - `canonical.rs`: RFC 4034 §6 canonical form and signed data. Names are lowercased per RFC 6840, so NSEC's next name is left alone. Types we keep opaque are used as received.
+  - `verify.rs`: verifies one RRset against one zone's keys and caps the TTLs.
+  - `denial.rs`: NSEC/NSEC3 proofs for NXDOMAIN, NODATA, wildcard expansion and zone cuts. A parent-side or DNAME record never denies names below it.
+  - `anchors.rs`: the IANA root KSKs (20326, 38696).
+  - **Work limits (KeyTrap):** `DnssecLimits` caps key-tag collisions tried, RRSIGs per RRset, verifications and NSEC3 hashes per client query. NSEC3 above 50 iterations is insecure (RFC 9276). The `Budget` is threaded through like the recursor's.
+  - **Test vectors:** the RFC 8080 Ed25519 RRSIGs are the corrected ones from verified erratum 4935; the printed ones are invalid.
 - `src/recursor/`: iterative resolution from the root hints (`hints.rs`, primed at startup), implementing `server::Resolver`. `classify.rs` turns one upstream response into Answer / Negative / Referral / Lame and is the bailiwick boundary: only records owned by names inside the sending server's zone are taken, glue only for the referral's NS names, referrals only strictly downward. `mod.rs` holds the walk:
   - Every client query gets one `Limits` budget (upstream queries, referrals, CNAME hops, NS lookups per delegation, nesting depth) threaded through nested resolutions as `Ctx`. Exhaustion is SERVFAIL.
   - A `(name, type)` already on the resolution stack is a cycle (circular glue). In-zone NS names without glue are never looked up.
@@ -41,8 +50,13 @@ Implementation follows the phased plan in `PLAN.md` (test-first, security featur
   - QNAME minimisation (RFC 9156) asks for A at each revealed label. NXDOMAIN on a minimised name falls back to the full name.
   - Servers are picked by smoothed RTT. A lame server is penalised. An address family that has never answered, or keeps failing, ranks behind one that works, so a broken IPv6 route costs no timeouts.
   - Upstream queries always set DO. DNSSEC records are stripped for clients without DO. Identical concurrent client queries are coalesced.
-- `src/sim/`: the simulated DNS network, compiled for unit tests and with the `test-util` feature. Servers are closures `Fn(&Message, Proto) -> Behavior` that can reply, send hostile packets (spoofed source, wrong ID, delays) or stay silent; every query is logged. `Zone` is a tiny authoritative zone (referrals with glue, CNAME/DNAME, NXDOMAIN/NODATA with SOA) and `SimNetwork::serve_zones` builds a hierarchy from them. Use `#[tokio::test(start_paused = true)]` so timeouts are instant and deterministic.
-- `tests/server.rs`: end-to-end tests against real listeners on localhost. `tests/upstream_live.rs` talks to a real root server and is `#[ignore]`d; run it with `cargo test --test upstream_live -- --ignored`.
+  - `validate.rs` validates every step before it is cached. The cache stores the validation state, so cache hits do no crypto.
+    - **Finding keys:** walk DS/DNSKEY down from the trust anchor toward the signer, or for unsigned data toward its owner, one label at a time. Every DS/DNSKEY fetch goes through the normal cached, budgeted path. The walk stops as insecure at the first delegation proven to have no DS. Stripped signatures in a secure zone are therefore bogus, not insecure.
+    - **DNSKEY sets** are validated against the parent DS, or the anchor for the root.
+    - **Bogus answers** become SERVFAIL with an Extended DNS Error unless the client set CD. Empty `trust_anchors` turns validation off; the unsigned recursor tests rely on that.
+    - `dnssec_tests.rs` builds a signed hierarchy with the sim signer and tampers with it.
+- `src/sim/`: the simulated DNS network, compiled for unit tests and with the `test-util` feature. Servers are closures `Fn(&Message, Proto) -> Behavior` that can reply, send hostile packets (spoofed source, wrong ID, delays) or stay silent; every query is logged. `Zone` is a tiny authoritative zone (referrals with glue, CNAME/DNAME, NXDOMAIN/NODATA with SOA) and `SimNetwork::serve_zones` builds a hierarchy from them. `Zone::sign` (`sign.rs`) adds Ed25519 or ECDSA keys, an NSEC or NSEC3 (optionally opt-out) chain and RRSIGs. Its answers to DO queries carry signatures and denial proofs, and it synthesizes wildcard answers. Use `#[tokio::test(start_paused = true)]` so timeouts are instant and deterministic.
+- `tests/server.rs`: end-to-end tests against real listeners on localhost. `tests/upstream_live.rs` (one root server) and `tests/recursor_live.rs` (full resolution and DNSSEC from the real anchors) are `#[ignore]`d; run them with `cargo test --test <name> -- --ignored`.
 - `fuzz/`: cargo-fuzz targets, a separate crate excluded from the workspace.
 
 Every parser of untrusted bytes needs a "never panics" proptest and a fuzz target. Tests for hostile input are named `hostile_*`, amplification defences `amplification_*`, anti-spoofing `spoof_*`.
@@ -58,8 +72,8 @@ cargo test -- --exact mod::test  # one exact test
 cargo clippy --all-targets -- -D warnings
 cargo fmt                        # format (cargo fmt --check in CI)
 ./ci.sh                          # fmt check + clippy -D warnings + tests; must pass before a phase is done
-cargo +nightly fuzz run parse_message -- -max_total_time=60   # needs cargo-fuzz installed
-cargo build --release --target x86_64-unknown-linux-musl   # static release build
+cargo +nightly fuzz run parse_message -- -max_total_time=60   # needs cargo-fuzz; targets: parse_message, parse_name, dnssec
+cargo build --release --target x86_64-unknown-linux-musl   # static release build (ring's C via clang, see .cargo/config.toml)
 cargo build --release --target aarch64-unknown-linux-musl  # same, for ARM boards (needs an aarch64 linker)
 ```
 

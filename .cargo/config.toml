@@ -1,0 +1,6 @@
+# ring compiles C and assembly. For the static musl targets, use clang as
+# the C compiler so no musl-gcc cross toolchain is needed. A CC_<target>
+# variable in the environment still takes precedence.
+[env]
+CC_x86_64_unknown_linux_musl = { value = "clang", force = false }
+CC_aarch64_unknown_linux_musl = { value = "clang", force = false }

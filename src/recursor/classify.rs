@@ -4,6 +4,8 @@
 //! sender's zone are taken from a response; everything else is dropped and
 //! never cached or used to steer resolution.
 
+use crate::cache::Validation;
+use crate::dnssec::Ede;
 use crate::wire::{Class, Message, Name, RData, RType, Rcode, Record};
 
 /// One resolution step's result for a single name.
@@ -13,10 +15,36 @@ pub struct Step {
     /// Records answering the name (CNAME/DNAME chain and data), with owner
     /// names normalized to our spelling.
     pub answers: Vec<Record>,
-    /// For negative results: SOA and denial records.
+    /// For negative results: SOA and denial records. For positive ones:
+    /// NSEC/NSEC3 proving a wildcard expansion, if any.
     pub authorities: Vec<Record>,
     /// The chain left the zone (or stopped) at this name: resolve it next.
     pub next: Option<Name>,
+    /// The zone of the server that answered (the root for cache hits).
+    pub zone: Name,
+    pub validation: Validation,
+    /// Why validation failed, for an Extended DNS Error.
+    pub ede: Option<Ede>,
+}
+
+impl Step {
+    pub fn new(
+        rcode: Rcode,
+        answers: Vec<Record>,
+        authorities: Vec<Record>,
+        next: Option<Name>,
+        zone: &Name,
+    ) -> Step {
+        Step {
+            rcode,
+            answers,
+            authorities,
+            next,
+            zone: zone.clone(),
+            validation: Validation::Indeterminate,
+            ede: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +96,21 @@ fn negative_authority(resp: &Message, zone: &Name) -> Vec<Record> {
                 r.rtype(),
                 RType::SOA | RType::NSEC | RType::NSEC3 | RType::RRSIG
             )
+        })
+        .cloned()
+        .collect()
+}
+
+/// NSEC/NSEC3 records (and signatures) that may prove a wildcard
+/// expansion in a positive answer.
+fn wildcard_authority(resp: &Message, zone: &Name) -> Vec<Record> {
+    resp.authorities
+        .iter()
+        .filter(|r| r.class == Class::IN && r.name.is_subdomain_of(zone))
+        .filter(|r| match &r.rdata {
+            RData::Nsec(_) | RData::Nsec3(_) => true,
+            RData::Rrsig(s) => matches!(s.type_covered, RType::NSEC | RType::NSEC3),
+            _ => false,
         })
         .cloned()
         .collect()
@@ -181,38 +224,36 @@ pub fn classify(resp: &Message, zone: &Name, qname: &Name, qtype: RType) -> Clas
 
     if !answers.is_empty() {
         let step = match end {
-            ChainEnd::Data => Step {
-                rcode: Rcode::NOERROR,
+            ChainEnd::Data => Step::new(
+                Rcode::NOERROR,
                 answers,
-                authorities: Vec::new(),
-                next: None,
-            },
+                wildcard_authority(resp, zone),
+                None,
+                zone,
+            ),
             ChainEnd::At(name) if name.is_subdomain_of(zone) => {
                 let auth = negative_authority(resp, zone);
                 if has_soa(&auth) {
                     // The chain ends in this zone with an authoritative
                     // NXDOMAIN or NODATA for the target.
-                    Step {
-                        rcode,
-                        answers,
-                        authorities: auth,
-                        next: None,
-                    }
+                    Step::new(rcode, answers, auth, None, zone)
                 } else {
-                    Step {
-                        rcode: Rcode::NOERROR,
+                    Step::new(
+                        Rcode::NOERROR,
                         answers,
-                        authorities: Vec::new(),
-                        next: Some(name),
-                    }
+                        wildcard_authority(resp, zone),
+                        Some(name),
+                        zone,
+                    )
                 }
             }
-            ChainEnd::At(name) => Step {
-                rcode: Rcode::NOERROR,
+            ChainEnd::At(name) => Step::new(
+                Rcode::NOERROR,
                 answers,
-                authorities: Vec::new(),
-                next: Some(name),
-            },
+                wildcard_authority(resp, zone),
+                Some(name),
+                zone,
+            ),
         };
         return Classified::Answer(step);
     }
@@ -222,12 +263,7 @@ pub fn classify(resp: &Message, zone: &Name, qname: &Name, qtype: RType) -> Clas
         if !resp.header.aa && !has_soa(&auth) {
             return Classified::Lame;
         }
-        return Classified::Negative(Step {
-            rcode,
-            answers: Vec::new(),
-            authorities: auth,
-            next: None,
-        });
+        return Classified::Negative(Step::new(rcode, Vec::new(), auth, None, zone));
     }
 
     // NOERROR without an answer: a referral or NODATA.
@@ -272,12 +308,7 @@ pub fn classify(resp: &Message, zone: &Name, qname: &Name, qtype: RType) -> Clas
 
     let auth = negative_authority(resp, zone);
     if has_soa(&auth) {
-        return Classified::Negative(Step {
-            rcode: Rcode::NOERROR,
-            answers: Vec::new(),
-            authorities: auth,
-            next: None,
-        });
+        return Classified::Negative(Step::new(Rcode::NOERROR, Vec::new(), auth, None, zone));
     }
     Classified::Lame
 }
