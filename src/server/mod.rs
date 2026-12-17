@@ -72,6 +72,16 @@ pub trait Resolver: Send + Sync + 'static {
     ) -> impl Future<Output = Resolution> + Send;
 }
 
+impl<R: Resolver> Resolver for Arc<R> {
+    fn resolve(
+        &self,
+        question: &Question,
+        opts: ResolveOptions,
+    ) -> impl Future<Output = Resolution> + Send {
+        (**self).resolve(question, opts)
+    }
+}
+
 /// Placeholder resolver: SERVFAIL for everything.
 pub struct ServFail;
 

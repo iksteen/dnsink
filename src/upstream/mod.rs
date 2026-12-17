@@ -165,6 +165,16 @@ impl<N: Network> UpstreamClient<N> {
             .and_then(|s| s.srtt)
     }
 
+    /// Mark `server` as slow or broken (it failed or answered uselessly),
+    /// so selection prefers other servers.
+    /// A penalised server ranks at least as badly as one that timed out.
+    pub fn penalize(&self, server: SocketAddr) {
+        self.with_state(server, |s| {
+            let doubled = s.srtt.unwrap_or(Duration::ZERO) * 2;
+            s.srtt = Some(doubled.max(self.cfg.udp_timeout).min(MAX_SRTT));
+        });
+    }
+
     fn with_state<T>(&self, server: SocketAddr, f: impl FnOnce(&mut ServerState) -> T) -> T {
         let mut map = self.servers.lock().expect("upstream state lock");
         if !map.contains_key(&server) && map.len() >= self.cfg.max_servers.max(1) {

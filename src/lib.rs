@@ -4,6 +4,7 @@
 pub mod cache;
 pub mod clock;
 pub mod overrides;
+pub mod recursor;
 pub mod server;
 #[cfg(any(test, feature = "test-util"))]
 pub mod sim;

@@ -3,10 +3,12 @@ use std::sync::Arc;
 
 use dnsink::clock::SystemClock;
 use dnsink::overrides::OverrideSet;
+use dnsink::recursor::{Recursor, RecursorConfig};
 use dnsink::server::acl::AccessList;
 use dnsink::server::tcp::{self, TcpConfig};
 use dnsink::server::udp::{self, UdpConfig};
-use dnsink::server::{Handler, ServFail, ServerConfig};
+use dnsink::server::{Handler, ServerConfig};
+use dnsink::upstream::net::RealNetwork;
 use tokio::net::{TcpListener, UdpSocket};
 
 #[global_allocator]
@@ -31,12 +33,22 @@ async fn main() -> std::io::Result<()> {
         .parse()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
 
+    let clock = SystemClock::shared();
+    let recursor = Arc::new(Recursor::new(
+        RecursorConfig::default(),
+        RealNetwork,
+        clock.clone(),
+    ));
+    tokio::spawn({
+        let recursor = recursor.clone();
+        async move { recursor.prime().await }
+    });
     let handler = Arc::new(Handler::new(
         ServerConfig::default(),
         AccessList::default(),
         Arc::new(OverrideSet::default()),
-        ServFail,
-        SystemClock::shared(),
+        recursor,
+        clock,
     ));
     let udp_socket = Arc::new(UdpSocket::bind(listen).await?);
     let tcp_listener = TcpListener::bind(listen).await?;
