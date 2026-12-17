@@ -300,11 +300,10 @@ async fn lame_and_dead_servers_are_skipped() {
         let res = ask(&r, &format!("{name}.example.com"), RType::A).await;
         assert_ne!(res.rcode, Rcode::SERVFAIL, "{name}");
     }
-    // Each bad server is tried once (two UDP attempts for the silent one),
-    // then avoided because of its penalised RTT.
-    let attempts = r.cfg.upstream.udp_attempts;
+    // Each bad server is tried once (one UDP attempt for the silent one:
+    // there are others to ask), then avoided because of its penalised RTT.
     assert!(
-        net.queries_to(sa("10.0.9.1")) <= attempts,
+        net.queries_to(sa("10.0.9.1")) <= 1,
         "{}",
         net.queries_to(sa("10.0.9.1"))
     );
@@ -312,6 +311,78 @@ async fn lame_and_dead_servers_are_skipped() {
         net.queries_to(sa("10.0.9.2")) <= 1,
         "{}",
         net.queries_to(sa("10.0.9.2"))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn dead_servers_cost_one_short_timeout_each() {
+    let net = world();
+    net.serve_zones(
+        sa(COM),
+        vec![Zone::new(
+            "com",
+            "example.com 172800 NS dead1.example.com
+             example.com 172800 NS dead2.example.com
+             example.com 172800 NS dead3.example.com
+             example.com 172800 NS ns1.example.com
+             dead1.example.com 172800 A 10.0.9.1
+             dead2.example.com 172800 A 10.0.9.2
+             dead3.example.com 172800 A 10.0.9.3
+             ns1.example.com 172800 A 10.0.2.1",
+        )],
+    );
+    for ip in ["10.0.9.1", "10.0.9.2", "10.0.9.3"] {
+        net.add_server(sa(ip), |_, _| Behavior::Silent);
+    }
+    let r = recursor(&net);
+    let started = tokio::time::Instant::now();
+    let res = ask(&r, "www.example.com", RType::A).await;
+    assert_eq!(addrs(&res), [ip("192.0.2.80")]);
+    // At worst all three dead servers come first: 800 ms each, not the
+    // 2 × 1.5 s of retrying each one; well within a stub's patience.
+    assert!(
+        started.elapsed() <= Duration::from_millis(3 * 800 + 100),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn dead_glueless_servers_cost_one_short_timeout_each() {
+    // Like uidai.gov.in: glueless nameservers, most of them dead. Each
+    // address is the only one known when it's asked, but more NS names are
+    // still to be looked up, so one short timeout is enough.
+    let net = world();
+    net.serve_zones(
+        sa(COM),
+        vec![Zone::new(
+            "com",
+            "example.com 172800 NS ns1.example.net
+             example.com 172800 NS ns2.example.net
+             example.com 172800 NS ns3.example.net",
+        )],
+    );
+    net.serve_zones(
+        sa(EXAMPLE_NET),
+        vec![Zone::new(
+            "example.net",
+            "ns1.example.net 300 A 10.0.9.1
+             ns2.example.net 300 A 10.0.9.2
+             ns3.example.net 300 A 10.0.2.4",
+        )],
+    );
+    for ip in ["10.0.9.1", "10.0.9.2"] {
+        net.add_server(sa(ip), |_, _| Behavior::Silent);
+    }
+    net.serve_zones(sa(EXAMPLE_COM_2), vec![example_com_zone()]);
+    let r = recursor(&net);
+    let started = tokio::time::Instant::now();
+    let res = ask(&r, "www.example.com", RType::A).await;
+    assert_eq!(addrs(&res), [ip("192.0.2.80")]);
+    assert!(
+        started.elapsed() <= Duration::from_millis(2 * 800 + 100),
+        "{:?}",
+        started.elapsed()
     );
 }
 

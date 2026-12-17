@@ -18,7 +18,14 @@ async fn query_a_root_server() {
         qclass: Class::IN,
     };
     let r = client
-        .query(root, &q, QueryOptions { dnssec_ok: true })
+        .query(
+            root,
+            &q,
+            QueryOptions {
+                dnssec_ok: true,
+                ..QueryOptions::default()
+            },
+        )
         .await
         .unwrap();
     // The root refers us to the com servers.

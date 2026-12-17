@@ -12,6 +12,7 @@ use siphasher::sip::SipHasher24;
 
 use super::acl::canonical;
 use crate::clock::SharedClock;
+use crate::sync::RwLockExt;
 
 pub const CLIENT_COOKIE_LEN: usize = 8;
 /// Length of a version 1 server cookie (RFC 9018 §4).
@@ -92,7 +93,7 @@ impl ServerCookies {
     /// Use `secret` from now on and forget any earlier one (at startup,
     /// when the configured secret replaces the random initial one).
     pub fn reset(&self, secret: [u8; 16]) {
-        let mut s = self.secrets.write().expect("cookie secrets lock");
+        let mut s = self.secrets.write_locked();
         *s = Secrets {
             current: secret,
             previous: None,
@@ -101,13 +102,13 @@ impl ServerCookies {
 
     /// The secret cookies are issued with.
     pub fn current_secret(&self) -> [u8; 16] {
-        self.secrets.read().expect("cookie secrets lock").current
+        self.secrets.read_locked().current
     }
 
     /// Start issuing cookies with `secret`; the old one stays accepted until
     /// the next rotation.
     pub fn rotate(&self, secret: [u8; 16]) {
-        let mut s = self.secrets.write().expect("cookie secrets lock");
+        let mut s = self.secrets.write_locked();
         s.previous = Some(std::mem::replace(&mut s.current, secret));
     }
 
@@ -120,7 +121,7 @@ impl ServerCookies {
         let mut cookie = [0u8; SERVER_COOKIE_LEN];
         cookie[0] = VERSION;
         cookie[4..8].copy_from_slice(&self.now().to_be_bytes());
-        let secret = self.secrets.read().expect("cookie secrets lock").current;
+        let secret = self.secrets.read_locked().current;
         let h = hash(&secret, client, &cookie[..8], ip);
         cookie[8..].copy_from_slice(&h);
         cookie
@@ -147,7 +148,7 @@ impl ServerCookies {
             let ts = u32::from_be_bytes(server[4..8].try_into().expect("4 bytes"));
             let age = self.now().wrapping_sub(ts) as i32 as i64;
             if (-MAX_FUTURE..=MAX_AGE).contains(&age) {
-                let secrets = self.secrets.read().expect("cookie secrets lock");
+                let secrets = self.secrets.read_locked();
                 // The reserved bytes are hashed as received, not forced to zero.
                 let ok_current = ct_eq(
                     &hash(&secrets.current, client, &server[..8], ip),

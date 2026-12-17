@@ -258,9 +258,21 @@ pub fn classify(resp: &Message, zone: &Name, qname: &Name, qtype: RType) -> Clas
         return Classified::Answer(step);
     }
 
+    // Without an answer, the response can only deny the name or refer
+    // downward, and a server can do neither for a name outside its zone,
+    // whatever SOA it attaches.
+    if !qname.is_subdomain_of(zone) {
+        return Classified::Lame;
+    }
+    // Some authoritative servers set neither AA nor RA. Like Unbound, take
+    // an entirely empty answer from them as authoritative; a recursive
+    // server's (RA without AA) is lame, and so is anything carrying NS
+    // records that weren't a downward referral (upward or sideways).
+    let has_ns = resp.authorities.iter().any(|r| r.rtype() == RType::NS);
+    let authoritative = resp.header.aa || (!resp.header.ra && !has_ns);
     if rcode == Rcode::NXDOMAIN {
         let auth = negative_authority(resp, zone);
-        if !resp.header.aa && !has_soa(&auth) {
+        if !authoritative && !has_soa(&auth) {
             return Classified::Lame;
         }
         return Classified::Negative(Step::new(rcode, Vec::new(), auth, None, zone));
@@ -307,7 +319,10 @@ pub fn classify(resp: &Message, zone: &Name, qname: &Name, qtype: RType) -> Clas
     }
 
     let auth = negative_authority(resp, zone);
-    if has_soa(&auth) {
+    // RFC 2308 asks for the zone's SOA, but some large providers leave it
+    // out. An authoritative empty answer is NODATA all the same, like an
+    // authoritative NXDOMAIN without SOA above; it just isn't cached.
+    if has_soa(&auth) || authoritative {
         return Classified::Negative(Step::new(Rcode::NOERROR, Vec::new(), auth, None, zone));
     }
     Classified::Lame
@@ -416,6 +431,18 @@ mod tests {
             classify(&resp, &n("example.com"), &n("www.bank.com"), RType::A),
             Classified::Lame
         );
+        // Nor deny it exists, AA or not, even with its own zone's SOA.
+        resp.answers.clear();
+        resp.authorities =
+            parse_records("example.com 300 SOA ns.example.com h.example.com 1 2 3 4 300");
+        for rcode in [Rcode::NOERROR, Rcode::NXDOMAIN] {
+            resp.header.rcode = rcode.0 as u8;
+            assert_eq!(
+                classify(&resp, &n("example.com"), &n("www.bank.com"), RType::A),
+                Classified::Lame,
+                "{rcode:?}"
+            );
+        }
     }
 
     #[test]
@@ -470,11 +497,48 @@ mod tests {
             panic!()
         };
         assert_eq!(s.rcode, Rcode::NOERROR);
-        // A SOA from another zone does not make a negative answer.
+        // A SOA from another zone is never taken, and without AA it does
+        // not make a negative answer either.
         let mut resp = reply_to(&query("www.example.com", RType::AAAA));
         resp.authorities = parse_records("bank.com 300 SOA ns.bank.com h.bank.com 1 2 3 4 300");
+        let Classified::Negative(s) =
+            classify(&resp, &n("example.com"), &n("www.example.com"), RType::AAAA)
+        else {
+            panic!()
+        };
+        assert!(s.authorities.is_empty(), "foreign SOA dropped");
+        // From a recursive server (RA, no AA) it's a lame answer.
+        resp.header.aa = false;
+        resp.header.ra = true;
         assert_eq!(
             classify(&resp, &n("example.com"), &n("www.example.com"), RType::AAAA),
+            Classified::Lame
+        );
+    }
+
+    #[test]
+    fn authoritative_nodata_without_soa() {
+        // bunnydns and others answer NODATA without the SOA RFC 2308 asks
+        // for; with AA set it is still a NODATA, not a lame server.
+        let resp = reply_to(&query("bunnyinfra.net", RType::A));
+        let Classified::Negative(s) =
+            classify(&resp, &n("bunnyinfra.net"), &n("bunnyinfra.net"), RType::A)
+        else {
+            panic!("an authoritative empty answer is NODATA")
+        };
+        assert_eq!(s.rcode, Rcode::NOERROR);
+        assert!(s.answers.is_empty());
+        // qh-cdn.com's servers set neither AA nor RA: still NODATA.
+        let mut resp = resp;
+        resp.header.aa = false;
+        assert!(matches!(
+            classify(&resp, &n("bunnyinfra.net"), &n("bunnyinfra.net"), RType::A),
+            Classified::Negative(_)
+        ));
+        // A recursive server's empty answer is lame.
+        resp.header.ra = true;
+        assert_eq!(
+            classify(&resp, &n("bunnyinfra.net"), &n("bunnyinfra.net"), RType::A),
             Classified::Lame
         );
     }

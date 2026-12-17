@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime};
 use super::{Config, ConfigError};
 use crate::server::tls::{CertStore, load_certified_key};
 use crate::server::{Handler, Policy, Resolver};
+use crate::sync::MutexExt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reloaded {
@@ -89,7 +90,7 @@ impl<R: Resolver> Live<R> {
     }
 
     fn cert_paths(&self) -> Option<(PathBuf, PathBuf)> {
-        let state = self.state.lock().expect("config state");
+        let state = self.state.locked();
         state
             .config
             .cert_paths()
@@ -97,7 +98,7 @@ impl<R: Resolver> Live<R> {
     }
 
     pub fn config(&self) -> Config {
-        self.state.lock().expect("config state").config.clone()
+        self.state.locked().config.clone()
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -106,7 +107,7 @@ impl<R: Resolver> Live<R> {
 
     /// Apply new config text. On error nothing changes.
     pub fn apply_text(&self, text: &str) -> Result<Reloaded, ConfigError> {
-        let mut state = self.state.lock().expect("config state");
+        let mut state = self.state.locked();
         if text == state.text {
             return Ok(Reloaded::Unchanged);
         }

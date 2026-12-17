@@ -192,3 +192,73 @@ async fn hostile_tcp_per_client_connection_cap() {
     tcp_send(&mut d, &query(4, "d.lan")).await;
     assert_eq!(tcp_recv(&mut d).await.header.id, 4);
 }
+
+/// Never answers: every query waits upstream until the client gives up,
+/// like a random-subdomain flood into a zone with silent nameservers.
+struct Stall;
+
+impl dnsink::server::Resolver for Stall {
+    async fn resolve(
+        &self,
+        _: &Question,
+        _: dnsink::server::ResolveOptions,
+    ) -> dnsink::server::Resolution {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn hostile_slow_queries_from_one_client_dont_starve_the_others() {
+    let overrides = OverrideSet::new(
+        vec![Override {
+            pattern: "*.lan".parse().unwrap(),
+            action: Action::Records(vec![RData::A(Ipv4Addr::new(192, 168, 1, 7))]),
+            ttl: None,
+        }],
+        5,
+    )
+    .unwrap();
+    let handler = Arc::new(Handler::new(
+        ServerConfig::default(),
+        AccessList::default(),
+        Arc::new(overrides),
+        Stall,
+        SystemClock::shared(),
+    ));
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let server = sock.local_addr().unwrap();
+    let cfg = UdpConfig {
+        max_inflight: 64,
+        max_inflight_per_client: 16,
+    };
+    let task = tokio::spawn(udp::serve(sock, handler, cfg));
+
+    // One client floods with queries that never resolve: far more than the
+    // whole in-flight budget, but within its rate limit burst.
+    let attacker = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+    for i in 0..200u16 {
+        let q = query(i, &format!("x{i}.stalled.example"));
+        attacker.send_to(&q, server).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Another client still gets answers, here from an override.
+    let client = UdpSocket::bind("127.0.0.3:0").await.unwrap();
+    let mut buf = [0u8; 512];
+    let mut answered = 0;
+    for i in 0..10 {
+        client.send_to(&query(i, "nas.lan"), server).await.unwrap();
+        if let Ok(Ok((n, _))) =
+            timeout(Duration::from_millis(200), client.recv_from(&mut buf)).await
+        {
+            let m = Message::parse(&buf[..n]).unwrap();
+            assert_eq!(m.rcode(), Rcode::NOERROR);
+            answered += 1;
+        }
+    }
+    task.abort();
+    assert_eq!(
+        answered, 10,
+        "other clients keep their share of the in-flight budget"
+    );
+}

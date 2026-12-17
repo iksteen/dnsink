@@ -16,7 +16,11 @@
 # Largest UDP response; bigger ones are truncated so the client retries
 # over TCP.
 # max_udp_payload = 1232
+# Queries resolving at once over UDP, in total and per client. A query
+# waiting on a slow nameserver holds its slot for seconds; the per-client
+# share keeps one client flooding random names from starving the rest.
 # udp_max_inflight = 1024
+# udp_max_inflight_per_client = 64
 # tcp_idle_timeout = "10s"
 # tcp_max_connections = 256
 # tcp_max_connections_per_client = 16
@@ -27,9 +31,11 @@
 # `slip`-th response is sent truncated so real clients retry over TCP.
 # rate = 100
 # burst = 400
-# Group clients by prefix. On a LAN, single hosts are the right unit.
+# Group clients by prefix. On a LAN, single hosts are the right unit: an
+# IPv6 LAN is a single /64, so /64 would put every host in one bucket.
+# If the resolver is reachable from the internet, use 24 and 56 instead.
 # ipv4_prefix = 32
-# ipv6_prefix = 64
+# ipv6_prefix = 128
 # Clients with a valid DNS cookie get this many times the limit.
 # cookie_multiplier = 10
 # slip = 2

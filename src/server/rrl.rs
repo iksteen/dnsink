@@ -13,11 +13,13 @@ use std::time::Duration;
 
 use super::acl::{canonical, mask};
 use crate::clock::SharedClock;
+use crate::sync::MutexExt;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RateLimitConfig {
     /// Prefix length clients are grouped by. The defaults track single
-    /// hosts, because on a LAN a whole office shares one /24.
+    /// hosts, because on a LAN a whole office shares one /24, and an IPv6
+    /// LAN is one /64.
     pub ipv4_prefix: u8,
     pub ipv6_prefix: u8,
     /// Sustained responses per second per prefix.
@@ -37,7 +39,7 @@ impl Default for RateLimitConfig {
     fn default() -> RateLimitConfig {
         RateLimitConfig {
             ipv4_prefix: 32,
-            ipv6_prefix: 64,
+            ipv6_prefix: 128,
             rate: 100.0,
             burst: 400.0,
             cookie_multiplier: 10.0,
@@ -104,9 +106,12 @@ impl RateLimiter {
         } else {
             (self.cfg.rate, self.cfg.burst)
         };
-        let now = self.clock.monotonic();
         let shard = &self.shards[self.hasher.hash_one(key) as usize % SHARDS];
-        let mut map = shard.lock().expect("rate limiter lock");
+        let mut map = shard.locked();
+        // Read the clock under the lock: read before it, a query that lost
+        // the race for the lock would see buckets updated after its time.
+        // The subtractions saturate all the same.
+        let now = self.clock.monotonic();
 
         let per_shard = self.cfg.max_entries.div_ceil(SHARDS).max(1);
         if !map.contains_key(&key) && map.len() >= per_shard {
@@ -120,7 +125,7 @@ impl RateLimiter {
                 } else {
                     (self.cfg.rate, self.cfg.burst)
                 };
-                b.tokens + (now - b.last).as_secs_f64() * r < cap
+                b.tokens + now.saturating_sub(b.last).as_secs_f64() * r < cap
             });
             if map.len() >= per_shard {
                 // Table full of active prefixes (a flood of distinct
@@ -134,9 +139,9 @@ impl RateLimiter {
             last: now,
             limited: 0,
         });
-        let elapsed = (now - bucket.last).as_secs_f64();
+        let elapsed = now.saturating_sub(bucket.last).as_secs_f64();
         bucket.tokens = (bucket.tokens + elapsed * rate).min(burst);
-        bucket.last = now;
+        bucket.last = bucket.last.max(now);
         if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
             bucket.limited = 0;
@@ -242,6 +247,40 @@ mod tests {
         let (rl, _) = limiter(small());
         count(&rl, "192.168.1.10", false, 30);
         assert_eq!(count(&rl, "192.168.1.11", false, 20).0, 20);
+        // An IPv6 LAN is one /64: its hosts must not share a bucket.
+        count(&rl, "fd00:1:2:3::10", false, 30);
+        assert_eq!(count(&rl, "fd00:1:2:3::11", false, 20).0, 20);
+    }
+
+    /// Two queries race: the one that read the clock first takes the lock
+    /// second, so it sees a bucket updated "in its future".
+    struct Racing(std::sync::atomic::AtomicU64);
+
+    impl crate::clock::Clock for Racing {
+        fn monotonic(&self) -> Duration {
+            // 10 s, 9 s, 8 s, ...: every read is older than the last.
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Duration::from_secs(10u64.saturating_sub(n))
+        }
+        fn unix_secs(&self) -> u64 {
+            1_700_000_000
+        }
+    }
+
+    #[test]
+    fn hostile_concurrent_queries_with_racing_clock_reads_dont_panic() {
+        let rl = RateLimiter::new(
+            RateLimitConfig {
+                max_entries: 16,
+                ..small()
+            },
+            Arc::new(Racing(Default::default())),
+        );
+        for i in 0..40 {
+            // Same client (the bucket path) and many (the eviction path).
+            rl.check(ip("192.0.2.1"), false);
+            rl.check(ip(&format!("192.0.2.{}", i + 2)), false);
+        }
     }
 
     #[test]
@@ -261,7 +300,7 @@ mod tests {
             let addr = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000u32 + i));
             rl.check(addr, false);
         }
-        let tracked: usize = rl.shards.iter().map(|s| s.lock().unwrap().len()).sum();
+        let tracked: usize = rl.shards.iter().map(|s| s.locked().len()).sum();
         assert!(tracked <= 64 + SHARDS, "tracked {tracked}");
         // Once buckets refill, idle entries make room for new clients.
         clock.advance(Duration::from_secs(10));

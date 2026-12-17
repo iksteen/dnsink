@@ -219,6 +219,15 @@ Then implement:
 - Release builds for x86_64 and aarch64 musl
 - Update `CLAUDE.md` with the real module layout and any new commands
 
+Done. Found and fixed along the way:
+- A clock race in the rate limiter underflowed, panicked under its lock and poisoned it: every later query panicked. Locks are poison-tolerant now, with a clippy rule.
+- One client with slow names could take every UDP in-flight slot: there is now a per-client share.
+- IPv6 rate limiting per `/64` lumped a whole SLAAC LAN together: the default is now `/128`.
+- Extras: EDNS padding on encrypted transports, QUIC Retry under load, a hardened systemd unit.
+- Real-world resolution, tested against the Tranco top 10k next to 1.1.1.1:
+  - NODATA without SOA, servers that mangle cookies or reject them, bogus answers from one stale server (retried elsewhere), adaptive timeouts.
+  - Result: no timeouts, and as many SERVFAILs as Cloudflare (15 each). The rest differ for reasons outside dnsink: unreachable or geo-filtered servers, expired signatures.
+
 ## Verification
 
 - Every phase ends green on `./ci.sh` (fmt check, clippy `-D warnings`, `cargo test`).

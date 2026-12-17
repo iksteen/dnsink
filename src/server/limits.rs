@@ -1,10 +1,11 @@
-//! Connection limits shared by the stream transports: a cap on all
-//! connections and one per client address.
+//! A cap on concurrent things in total and per client address: connections
+//! on the stream transports, queries in flight over UDP.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
+use crate::sync::MutexExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub struct ConnectionLimiter {
@@ -32,7 +33,7 @@ impl ConnectionLimiter {
     /// A permit for one more connection from `ip`, if within both limits.
     pub fn try_acquire(&self, ip: IpAddr) -> Option<ConnectionPermit> {
         let total = self.total.clone().try_acquire_owned().ok()?;
-        let mut map = self.per_client.lock().expect("connection table lock");
+        let mut map = self.per_client.locked();
         let count = map.entry(ip).or_insert(0);
         if *count >= self.max_per_client {
             return None;
@@ -48,7 +49,7 @@ impl ConnectionLimiter {
 
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
-        let mut map = self.per_client.lock().expect("connection table lock");
+        let mut map = self.per_client.locked();
         if let Some(count) = map.get_mut(&self.ip) {
             *count -= 1;
             if *count == 0 {
@@ -74,6 +75,6 @@ mod tests {
         assert!(l.try_acquire(b).is_none(), "total");
         drop(a1);
         assert!(l.try_acquire(b).is_some(), "released");
-        assert!(l.per_client.lock().unwrap().len() <= 2);
+        assert!(l.per_client.locked().len() <= 2);
     }
 }

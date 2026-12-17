@@ -84,6 +84,7 @@ pub struct RawServer {
     pub listen: Option<Vec<String>>,
     pub max_udp_payload: Option<u16>,
     pub udp_max_inflight: Option<usize>,
+    pub udp_max_inflight_per_client: Option<usize>,
     pub tcp_idle_timeout: Option<Dur>,
     pub tcp_max_connections: Option<usize>,
     pub tcp_max_connections_per_client: Option<usize>,
@@ -480,6 +481,7 @@ fn tls_settings(raw: &RawTls) -> Result<Option<TlsSettings>, ConfigError> {
             raw.max_streams_per_connection
                 .unwrap_or(d.max_streams_per_connection),
         )?,
+        ..d
     };
     if limits.handshake_timeout.is_zero() || limits.idle_timeout.is_zero() {
         return Err(invalid(
@@ -556,6 +558,11 @@ fn listener_configs(raw: &RawServer) -> Result<(UdpConfig, TcpConfig), ConfigErr
         max_inflight: positive(
             "server.udp_max_inflight",
             raw.udp_max_inflight.unwrap_or(du.max_inflight),
+        )?,
+        max_inflight_per_client: positive(
+            "server.udp_max_inflight_per_client",
+            raw.udp_max_inflight_per_client
+                .unwrap_or(du.max_inflight_per_client),
         )?,
     };
     let tcp = TcpConfig {

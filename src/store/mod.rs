@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use crate::cache::{CacheKey, Entry, Validation};
 use crate::clock::SharedClock;
+use crate::sync::MutexExt;
 use segment::{HEADER_LEN, Header};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,7 +273,7 @@ impl Store {
 
     /// Entries currently indexed.
     pub fn len(&self) -> usize {
-        self.index.lock().expect("store index").map.len()
+        self.index.locked().map.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -281,7 +282,7 @@ impl Store {
 
     /// Bytes in all segments.
     pub fn disk_bytes(&self) -> u64 {
-        let index = self.index.lock().expect("store index");
+        let index = self.index.locked();
         index.segments.values().map(|s| s.size).sum()
     }
 
@@ -311,18 +312,14 @@ impl Store {
     /// Whether `key` may be on disk (a cheap, in-memory check).
     pub fn contains(&self, key: &CacheKey) -> bool {
         let hash = self.hasher.hash_one(key);
-        self.index
-            .lock()
-            .expect("store index")
-            .map
-            .contains_key(&hash)
+        self.index.locked().map.contains_key(&hash)
     }
 
     /// Read `key` back, rebased onto cache time `now_mono`. Blocking.
     pub fn get_blocking(&self, key: &CacheKey, now_mono: u32) -> Option<Entry> {
         let hash = self.hasher.hash_one(key);
         let (file, loc) = {
-            let index = self.index.lock().expect("store index");
+            let index = self.index.locked();
             let loc = *index.map.get(&hash)?;
             (index.segments.get(&loc.seg)?.file.clone(), loc)
         };
@@ -363,7 +360,7 @@ impl Store {
     pub fn load_all(&self, now_mono: u32, mut f: impl FnMut(CacheKey, Entry)) {
         let now_unix = self.clock.unix_secs() as u32;
         let segments: Vec<(u32, Arc<File>, u64)> = {
-            let index = self.index.lock().expect("store index");
+            let index = self.index.locked();
             index
                 .segments
                 .iter()
@@ -378,7 +375,7 @@ impl Store {
             }
             let mut found = Vec::new();
             segment::scan(&bytes, |s| found.push(s));
-            let index = self.index.lock().expect("store index");
+            let index = self.index.locked();
             let live: Vec<_> = found
                 .into_iter()
                 .filter(|s| {
@@ -528,7 +525,7 @@ impl Writer {
     }
 
     fn active_size(&self) -> u64 {
-        self.index.lock().expect("store index").segments[&self.active].size
+        self.index.locked().segments[&self.active].size
     }
 
     /// Append one frame to the active segment (starting a new one if it is
@@ -539,7 +536,7 @@ impl Writer {
             self.rotate()?;
         }
         self.out.write_all(frame)?;
-        let mut index = self.index.lock().expect("store index");
+        let mut index = self.index.locked();
         let seg = index
             .segments
             .get_mut(&self.active)
@@ -564,7 +561,7 @@ impl Writer {
             self.pending.clear();
             return;
         }
-        let mut index = self.index.lock().expect("store index");
+        let mut index = self.index.locked();
         for (hash, loc) in self.pending.drain(..) {
             index.map.insert(hash, loc);
         }
@@ -576,18 +573,14 @@ impl Writer {
         self.next_id += 1;
         let seg = new_segment(&self.cfg.dir, id)?;
         let file = OpenOptions::new().append(true).open(&seg.path)?;
-        self.index
-            .lock()
-            .expect("store index")
-            .segments
-            .insert(id, seg);
+        self.index.locked().segments.insert(id, seg);
         self.out = BufWriter::new(file);
         self.active = id;
         Ok(())
     }
 
     fn delete_segment(&mut self, id: u32) {
-        let mut index = self.index.lock().expect("store index");
+        let mut index = self.index.locked();
         index.map.retain(|_, loc| loc.seg != id);
         if let Some(seg) = index.segments.remove(&id) {
             drop(index);
@@ -602,7 +595,7 @@ impl Writer {
     fn compact(&mut self) {
         let now = self.clock.unix_secs() as u32;
         let victims: Vec<u32> = {
-            let mut index = self.index.lock().expect("store index");
+            let mut index = self.index.locked();
             index.map.retain(|_, loc| loc.expires > now);
             let mut live: HashMap<u32, u64> = HashMap::new();
             for loc in index.map.values() {
@@ -629,7 +622,7 @@ impl Writer {
         }
         loop {
             let oldest = {
-                let index = self.index.lock().expect("store index");
+                let index = self.index.locked();
                 let total: u64 = index.segments.values().map(|s| s.size).sum();
                 if total <= self.cfg.max_bytes {
                     break;
@@ -647,7 +640,7 @@ impl Writer {
     /// delete it.
     fn rewrite(&mut self, id: u32) -> io::Result<()> {
         let (file, live): (Arc<File>, Vec<(u64, Loc)>) = {
-            let index = self.index.lock().expect("store index");
+            let index = self.index.locked();
             let Some(seg) = index.segments.get(&id) else {
                 return Ok(());
             };

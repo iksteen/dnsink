@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::header::{Counts, HEADER_LEN};
-use super::{Edns, Header, MAX_MESSAGE_LEN, Name, Question, RType, Record};
+use super::{Edns, EdnsOption, Header, MAX_MESSAGE_LEN, Name, Question, RType, Record};
 
 /// Low-level output buffer with optional name compression.
 pub(crate) struct Encoder {
@@ -145,7 +145,10 @@ pub struct MessageBuilder {
     counts: Counts,
     section: Section,
     limit: usize,
+    /// `limit` plus the room reserved for the OPT record.
+    max_len: usize,
     edns: Option<Edns>,
+    pad_block: Option<usize>,
 }
 
 impl MessageBuilder {
@@ -162,8 +165,17 @@ impl MessageBuilder {
             counts: Counts::default(),
             section: Section::Question,
             limit: limit.saturating_sub(reserve),
+            max_len: limit,
             edns,
+            pad_block: None,
         }
+    }
+
+    /// Pad the finished message with an EDNS Padding option (RFC 7830) to
+    /// a multiple of `block` bytes, as far as the size limit allows. Has no
+    /// effect without EDNS.
+    pub fn pad_to(&mut self, block: usize) {
+        self.pad_block = Some(block.max(1));
     }
 
     pub fn header_mut(&mut self) -> &mut Header {
@@ -258,6 +270,17 @@ impl MessageBuilder {
 
     /// Append the OPT record (if any), write the header and return the bytes.
     pub fn finish(mut self) -> Vec<u8> {
+        if let (Some(block), Some(edns)) = (self.pad_block, &mut self.edns) {
+            // The padding option's own 4-byte header counts too.
+            let unpadded = self.enc.len() + edns.wire_len() + 4;
+            let padded = unpadded.next_multiple_of(block).min(self.max_len);
+            if padded >= unpadded {
+                edns.options.push(EdnsOption {
+                    code: EdnsOption::PADDING,
+                    data: vec![0; padded - unpadded].into(),
+                });
+            }
+        }
         if let Some(edns) = &self.edns {
             self.enc.u8(0);
             self.enc.u16(RType::OPT.0);
@@ -480,5 +503,59 @@ mod tests {
             buf[4..12].copy_from_slice(&[0, qd, 0, an, 0, ns, 0, ar]);
             let _ = Message::parse(&buf);
         }
+    }
+
+    fn padded(limit: usize, edns: Option<Edns>, records: usize) -> Vec<u8> {
+        let mut b = MessageBuilder::new(Header::default(), limit, edns);
+        b.question(&Question {
+            name: n("example.com"),
+            qtype: RType::A,
+            qclass: Class::IN,
+        })
+        .unwrap();
+        for i in 0..records {
+            b.record(Section::Answer, &a("example.com", i as u8))
+                .unwrap();
+        }
+        b.pad_to(468);
+        b.finish()
+    }
+
+    #[test]
+    fn padding_fills_to_the_block_size() {
+        for records in [0, 1, 20, 40] {
+            let wire = padded(MAX_MESSAGE_LEN, Some(Edns::default()), records);
+            assert_eq!(
+                wire.len() % 468,
+                0,
+                "{records} records: {} bytes",
+                wire.len()
+            );
+            let msg = Message::parse(&wire).unwrap();
+            assert_eq!(msg.answers.len(), records);
+            let pad = msg
+                .edns
+                .unwrap()
+                .option(EdnsOption::PADDING)
+                .unwrap()
+                .to_vec();
+            assert!(pad.iter().all(|&b| b == 0), "padding octets are zero");
+        }
+    }
+
+    #[test]
+    fn padding_never_exceeds_the_limit() {
+        // 27 records make 476 bytes: past one block, and the next (936)
+        // is over the 512-byte limit, so pad only up to the limit.
+        let wire = padded(512, Some(Edns::default()), 27);
+        assert_eq!(wire.len(), 512);
+        assert!(Message::parse(&wire).is_ok());
+    }
+
+    #[test]
+    fn padding_needs_edns() {
+        let wire = padded(MAX_MESSAGE_LEN, None, 1);
+        assert!(Message::parse(&wire).unwrap().edns.is_none());
+        assert_ne!(wire.len() % 468, 0);
     }
 }

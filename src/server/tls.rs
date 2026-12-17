@@ -45,6 +45,11 @@ pub struct EncryptedLimits {
     pub max_connections_per_client: usize,
     /// Concurrent queries (streams) on one connection.
     pub max_streams_per_connection: usize,
+    /// QUIC: with more handshakes than this in progress, clients must first
+    /// prove they own their address with a Retry round trip (RFC 9000
+    /// §8.1.2), so spoofed Initials can't spend our crypto or take another
+    /// host's connection slots.
+    pub quic_retry_above_handshakes: usize,
 }
 
 impl Default for EncryptedLimits {
@@ -55,6 +60,7 @@ impl Default for EncryptedLimits {
             max_connections: 512,
             max_connections_per_client: 32,
             max_streams_per_connection: 64,
+            quic_retry_above_handshakes: 16,
         }
     }
 }

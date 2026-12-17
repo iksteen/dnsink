@@ -27,6 +27,7 @@ Implementation follows the phased plan in `PLAN.md` (test-first, security featur
 - `src/wire/`: the DNS codec. `Reader` is a bounds-checked cursor over a whole message (compression pointers must point strictly backwards, at most 32 per name). `Message::parse` turns bytes into owned types. `MessageBuilder` serializes under a size limit: it compresses names, reserves room for the OPT record, sets TC when the question/answer/authority sections overflow, and supports checkpoint/rollback to drop whole RRsets. `Name` compares case-insensitively; use `eq_exact` for 0x20 checks.
 - `src/overrides/`: local overrides. `Pattern` parses and matches whole-label wildcards with a DP matcher (O(tokens × labels), no backtracking). `OverrideSet` indexes exact names in a hash map and wildcard patterns by their rightmost literal label, with each bucket pre-sorted by `Specificity`.
 - `src/clock.rs`: the `Clock` trait. Anything time-based (rate limits, cookies, TTLs) takes a `SharedClock`, so tests use `MockClock`.
+- `src/sync.rs`: poison-tolerant locks (`MutexExt::locked`, `RwLockExt::read_locked`/`write_locked`). `clippy.toml` forbids `Mutex::lock` and `RwLock::read`/`write`: one panic under a shared lock (an RRL clock race, since fixed) once poisoned it, and every later query panicked. Read the clock *after* taking a lock that orders time-based state, and subtract times with `saturating_sub`.
 - `src/server/`: the client-facing side. `Handler::handle` is the pipeline shared by every transport: parse → cookies → rate limit (UDP only) → ACL → sanity checks → overrides (following CNAME overrides) → `Resolver` → response shaping. `Resolver` is the seam to the recursor; `ServFail` is a stub for tests. `udp.rs` and `tcp.rs` are thin listeners, bound through `bind.rs` (IPv6 sockets are v6-only, so `0.0.0.0:53` and `[::]:53` coexist); `tcp::serve_connection` works on any `AsyncRead`/`AsyncWrite` pair so TLS can reuse it.
   - Encrypted transports, all feeding the same `Handler::handle` as `Transport::Stream`:
     - `tls.rs`: `CertStore` is the rustls cert resolver for every transport, swapped via `ArcSwap`, so a renewed certificate reaches DoT, DoH and DoQ without a restart. Each transport builds its own rustls config for its ALPN (`dot`, `h2`/`http/1.1`, `h3`, `doq`). QUIC is TLS 1.3 only, with no 0-RTT (replayable). `accept_tls` and `quic::accept` drop clients outside the ACL before the handshake (`Handler::allows`), then apply `limits::ConnectionLimiter` and a handshake timeout. DoT reuses `tcp::serve_connection` over the TLS stream.
@@ -37,10 +38,19 @@ Implementation follows the phased plan in `PLAN.md` (test-first, security featur
   - `Resolution::extended_error` becomes an EDE option (RFC 8914) for EDNS clients.
   - Outsiders get REFUSED (subject to the rate limiter on UDP). ANY gets a synthesized RFC 8482 HINFO and never reaches the resolver.
   - A response that overflows the size limit is sent empty with TC set, not partially filled.
-  - The rate limiter tracks single hosts by default (`/32`, `/64`), not `/24`: on a LAN a whole office shares one `/24`. Clients with a valid server cookie get a separate bucket with a 10× larger limit.
+  - The rate limiter tracks single hosts by default (`/32`, `/128`), not `/24` or `/64`: on a LAN a whole office shares one `/24`, and SLAAC puts every IPv6 client in one `/64`. Clients with a valid server cookie get a separate bucket with a 10× larger limit.
+  - UDP queries in flight are capped in total (1024) and per client (64), so one client asking for slow names can't starve the others.
+  - EDNS padding (RFC 8467): over encrypted transports, a padded query gets a response padded to a multiple of 468 bytes (`MessageBuilder::pad_to`). Plain UDP/TCP is never padded.
+  - QUIC (DoQ, DoH3) sends a Retry to clients that haven't proven their address once `quic_retry_above_handshakes` handshakes (default 16) are in progress, so spoofed Initials can't make it amplify or burn CPU.
 - `src/upstream/`: the outgoing query client (`UpstreamClient::query`, iterative, RD=0). `net::Network` is the I/O seam: `RealNetwork` uses real sockets, `sim::SimNetwork` simulates servers. Per-server state (smoothed RTT, 0x20 support, EDNS support, cookies) lives in a bounded table.
   - A wrong 0x20 case over UDP only moves that query to TCP. 0x20 is disabled for a server only when its TCP answer has the wrong case too, so a spoofer can never switch it off.
   - A server that once sent a server cookie and then answers without one is treated the same way: retry over TCP, and re-learn the cookie.
+  - Broken servers seen in the wild, each handled without letting a spoofer turn a defence off:
+    - BADCOOKIE twice: stop echoing the server cookie.
+    - FORMERR to a query with a cookie: drop the cookie option, keep EDNS.
+    - Only answers carrying someone else's client cookie (exact case and all), and dead TCP: stop sending cookies to that server. Over UDP such answers are discarded while dnsink waits for the real one.
+    - Wrong case and dead TCP: disable 0x20 for that server.
+  - Timeouts adapt: the first UDP attempt waits 4× the server's smoothed RTT (400 ms to `udp_timeout`), 800 ms for a server never measured, and a retry the full `udp_timeout`. A timeout doubles the RTT estimate. `QueryOptions::single_attempt` skips the retry; the recursor sets it while the zone has other servers (or glueless NS names) left, so a dead server costs one short timeout.
 - `src/cache/`: the in-memory response cache. `entry.rs` is the compact encoding shared with the future disk store: one `Box<[u8]>` of length-prefixed wire records per cached response, owner elided when it equals the query name, `u16` section offsets, bitflags for negative/validation state. Record TTLs are capped to the entry lifetime at encode time and counted down at decode time. `mod.rs` shards entries into slot vectors indexed by a `hashbrown::HashTable<u32>` (one copy of each key), hashed with randomly keyed SipHash, evicted with CLOCK under a byte budget (default 32 MiB). Cache time is monotonic seconds, never wall time.
   - Negative answers are cached for min(SOA TTL, SOA MINIMUM), capped at 1 h, and not at all without a SOA. Bogus answers live at most 60 s. SERVFAIL is never cached.
   - `tests/cache_size.rs` counts real heap bytes per entry with a counting allocator on the Cloudflare benchmark mix and fails above 420 bytes (currently about 260). Keep it the only test in that file.
@@ -56,7 +66,7 @@ Implementation follows the phased plan in `PLAN.md` (test-first, security featur
   - `anchors.rs`: the IANA root KSKs (20326, 38696).
   - **Work limits (KeyTrap):** `DnssecLimits` caps key-tag collisions tried, RRSIGs per RRset, verifications and NSEC3 hashes per client query. NSEC3 above 50 iterations is insecure (RFC 9276). The `Budget` is threaded through like the recursor's.
   - **Test vectors:** the RFC 8080 Ed25519 RRSIGs are the corrected ones from verified erratum 4935; the printed ones are invalid.
-- `src/recursor/`: iterative resolution from the root hints (`hints.rs`, primed at startup), implementing `server::Resolver`. `classify.rs` turns one upstream response into Answer / Negative / Referral / Lame and is the bailiwick boundary: only records owned by names inside the sending server's zone are taken, glue only for the referral's NS names, referrals only strictly downward. `mod.rs` holds the walk:
+- `src/recursor/`: iterative resolution from the root hints (`hints.rs`, primed at startup), implementing `server::Resolver`. `classify.rs` turns one upstream response into Answer / Negative / Referral / Lame and is the bailiwick boundary: only records owned by names inside the sending server's zone are taken, glue only for the referral's NS names, referrals only strictly downward. A response for a name outside the server's zone is lame. An authoritative empty answer without a SOA is still NODATA (common in the wild); "authoritative" is AA, or no RA and no NS records (an upward referral has NS). `mod.rs` holds the walk:
   - Every client query gets one `Limits` budget (upstream queries, referrals, CNAME hops, NS lookups per delegation, nesting depth) threaded through nested resolutions as `Ctx`. Exhaustion is SERVFAIL.
   - A `(name, type)` already on the resolution stack is a cycle (circular glue). In-zone NS names without glue are never looked up.
   - Delegations and glue live in a separate infra `Cache`, never served as answers. Answers are cached per hop.
@@ -66,11 +76,13 @@ Implementation follows the phased plan in `PLAN.md` (test-first, security featur
   - `validate.rs` validates every step before it is cached. The cache stores the validation state, so cache hits do no crypto.
     - **Finding keys:** walk DS/DNSKEY down from the trust anchor toward the signer, or for unsigned data toward its owner, one label at a time. Every DS/DNSKEY fetch goes through the normal cached, budgeted path. The walk stops as insecure at the first delegation proven to have no DS. Stripped signatures in a secure zone are therefore bogus, not insecure.
     - **DNSKEY sets** are validated against the parent DS, or the anchor for the root.
-    - **Bogus answers** become SERVFAIL with an Extended DNS Error unless the client set CD. Empty `trust_anchors` turns validation off; the unsigned recursor tests rely on that.
+    - **Bogus answers** are first asked again at up to 2 other servers of the zone, within the budget: one server with stale signatures shouldn't break a zone (sba.gov did this). If they're bogus too, they become SERVFAIL with an Extended DNS Error unless the client set CD. Nameserver addresses that are bogus are unusable; Cloudflare uses them anyway, dnsink doesn't. Empty `trust_anchors` turns validation off; the unsigned recursor tests rely on that.
     - `dnssec_tests.rs` builds a signed hierarchy with the sim signer and tampers with it.
 - `src/sim/`: the simulated DNS network, compiled for unit tests and with the `test-util` feature. Servers are closures `Fn(&Message, Proto) -> Behavior` that can reply, send hostile packets (spoofed source, wrong ID, delays) or stay silent; every query is logged. `Zone` is a tiny authoritative zone (referrals with glue, CNAME/DNAME, NXDOMAIN/NODATA with SOA) and `SimNetwork::serve_zones` builds a hierarchy from them. `Zone::sign` (`sign.rs`) adds Ed25519 or ECDSA keys, an NSEC or NSEC3 (optionally opt-out) chain and RRSIGs. Its answers to DO queries carry signatures and denial proofs, and it synthesizes wildcard answers. Use `#[tokio::test(start_paused = true)]` so timeouts are instant and deterministic.
 - `tests/server.rs`: end-to-end tests against real listeners on localhost. `tests/encrypted.rs` does the same for DoT, DoH (HTTP/1.1, /2, /3) and DoQ, with an rcgen certificate and real rustls/hyper/quinn/h3 clients. `tests/upstream_live.rs` (one root server) and `tests/recursor_live.rs` (full resolution and DNSSEC from the real anchors) are `#[ignore]`d; run them with `cargo test --test <name> -- --ignored`.
 - `fuzz/`: cargo-fuzz targets, a separate crate excluded from the workspace.
+- `examples/bench.rs` (needs `--features test-util`): an open-loop load generator. By default it runs dnsink against a simulated hierarchy (optionally signed, with latency); `--server` targets a running resolver and `--names-file` a list of real names. It reports loss, rcodes, latency percentiles, upstream queries per client query, cache size and RSS. `examples/cache_mem.rs` churns the cache at its byte budget and reports RSS against it.
+- `dist/dnsink.service`: a hardened systemd unit (DynamicUser, `CAP_NET_BIND_SERVICE` only, a syscall filter, `MemoryDenyWriteExecute`, `--check` before start, SIGHUP on reload). It sets `MIMALLOC_PURGE_DELAY=0` and `MIMALLOC_ARENA_EAGER_COMMIT=0`: with them, RSS stays near 1.1× the cache budget under churn instead of 1.6×, at no measurable throughput cost.
 
 Every parser of untrusted bytes needs a "never panics" proptest and a fuzz target. Tests for hostile input are named `hostile_*`, amplification defences `amplification_*`, anti-spoofing `spoof_*`.
 
@@ -83,13 +95,16 @@ cargo run -- -c dev.toml --check  # validate a config and exit
 cargo test                       # all tests
 cargo test <name_substring>      # tests whose path contains the substring
 cargo test -- --exact mod::test  # one exact test
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt                        # format (cargo fmt --check in CI)
 ./ci.sh                          # fmt check + clippy -D warnings + tests; must pass before a phase is done
 cargo +nightly fuzz run parse_message -- -max_total_time=60   # needs cargo-fuzz; targets: parse_message, parse_name, dnssec, segment, config, doh
 cargo build --release --target x86_64-unknown-linux-musl   # static-pie release build; needs `zig` (see below)
 cargo build --release --target aarch64-unknown-linux-musl  # same, for ARM boards; test with qemu-aarch64-static
 cargo build --release                                      # glibc build: needs only a host C compiler
+cargo run --release --example bench --features test-util -- --clients 500 --rate 40 --duration 20   # load test, simulated upstream
+cargo run --release --example cache_mem                    # cache RSS against its budget
+RUST_LOG=dnsink::recursor=trace cargo run -- -c dev.toml   # every upstream query with its time and result
 ```
 
 ## Architecture guidelines

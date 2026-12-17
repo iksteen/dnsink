@@ -25,6 +25,7 @@ use tokio_rustls::TlsAcceptor;
 
 use super::tls::{ALPN_H2, ALPN_H3, ALPN_HTTP11, CertStore, EncryptedLimits, accept_tls};
 use super::{Handler, Resolver, Transport, quic};
+use crate::sync::MutexExt;
 use crate::wire::Message;
 
 pub const DNS_MESSAGE: &str = "application/dns-message";
@@ -170,12 +171,11 @@ struct Activity {
 
 impl Activity {
     fn touch(&self) {
-        *self.last.lock().expect("activity lock") = Instant::now();
+        *self.last.locked() = Instant::now();
     }
 
     fn idle_for(&self) -> Option<Duration> {
-        (self.inflight.load(Ordering::SeqCst) == 0)
-            .then(|| self.last.lock().expect("activity lock").elapsed())
+        (self.inflight.load(Ordering::SeqCst) == 0).then(|| self.last.locked().elapsed())
     }
 }
 

@@ -1,0 +1,69 @@
+# systemd unit for dnsink. Install the binary as /usr/local/bin/dnsink and
+# the config as /etc/dnsink/dnsink.toml, then:
+#   cp dist/dnsink.service /etc/systemd/system/ && systemctl enable --now dnsink
+#
+# dnsink runs as a throwaway unprivileged user (DynamicUser) that may bind
+# ports below 1024 and do nothing else of note. For the disk cache, set
+# `[cache] dir = "/var/cache/dnsink"` (CacheDirectory below creates it).
+#
+# TLS keys are usually readable by root only. Either make the key readable
+# by a group and add it here (SupplementaryGroups=ssl-cert on Debian), so
+# renewals are picked up live, or pass the files in as credentials:
+#   LoadCredential=tls.crt:/etc/letsencrypt/live/dns.example/fullchain.pem
+#   LoadCredential=tls.key:/etc/letsencrypt/live/dns.example/privkey.pem
+# with cert = "/run/credentials/dnsink.service/tls.crt" (and key likewise)
+# in the config; credentials are copied at start, so restart after renewal.
+
+[Unit]
+Description=dnsink caching recursive DNS resolver
+After=network-online.target
+Wants=network-online.target
+Before=nss-lookup.target
+Wants=nss-lookup.target
+
+[Service]
+Type=exec
+ExecStartPre=/usr/local/bin/dnsink -c /etc/dnsink/dnsink.toml --check
+ExecStart=/usr/local/bin/dnsink -c /etc/dnsink/dnsink.toml
+# The config also reloads by itself when the file changes.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+# Hand freed memory back to the OS at once: resident memory then stays near
+# 1.1x the cache budget instead of 1.6x, at no measurable cost in speed.
+Environment=MIMALLOC_PURGE_DELAY=0 MIMALLOC_ARENA_EAGER_COMMIT=0
+
+DynamicUser=yes
+CacheDirectory=dnsink
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+UMask=0077
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

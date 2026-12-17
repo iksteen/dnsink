@@ -466,6 +466,78 @@ async fn hostile_expired_signatures() {
     assert_bogus(&ask(&r, "www.example.com", RType::A).await, 7, "expired");
 }
 
+/// Give example.com more nameservers, each serving a copy whose signatures
+/// expired (a server the zone's operator forgot to update).
+fn add_stale_example_com_servers(w: &World, ips: &[&str]) {
+    let mut com = w.com.clone();
+    for (i, addr) in ips.iter().enumerate() {
+        com.records.extend(crate::sim::parse_records(&format!(
+            "example.com 172800 NS stale{i}.example.com
+             stale{i}.example.com 172800 A {addr}"
+        )));
+        let stale = SignOptions {
+            inception: 1_500_000_000,
+            expiration: 1_600_000_000,
+            ..SignOptions::default()
+        };
+        w.net
+            .serve_zones(sa(addr), vec![example_com(&w.example_com_keys, &stale)]);
+    }
+    w.net.serve_zones(sa(COM), vec![com]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn bogus_answer_from_one_server_is_retried_at_another() {
+    // Like sba.gov: one of its servers serves expired signatures. The
+    // server asked first is random; validation failures must move on.
+    let w = world();
+    add_stale_example_com_servers(&w, &["10.0.2.9"]);
+    let r = recursor(&w);
+    for (name, qtype) in [
+        ("www.example.com", RType::A),
+        ("alias.example.com", RType::A),
+        ("a.sub.example.com", RType::A),
+        ("x.wild.example.com", RType::A),
+        ("y.wild.example.com", RType::A),
+        ("www.example.com", RType::AAAA),
+        ("nothing.example.com", RType::A),
+        ("example.com", RType::MX),
+    ] {
+        let res = ask(&r, name, qtype).await;
+        assert!(
+            res.rcode != Rcode::SERVFAIL && res.authenticated,
+            "{name} {qtype:?}: {:?} {:?}",
+            res.rcode,
+            res.extended_error
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn hostile_bogus_retries_are_bounded() {
+    let w = world();
+    let stale = [
+        "10.0.2.9",
+        "10.0.2.10",
+        "10.0.2.11",
+        "10.0.2.12",
+        "10.0.2.13",
+    ];
+    add_stale_example_com_servers(&w, &stale);
+    // The good server goes silent: every answer left is bogus.
+    w.net.add_server(sa(EXAMPLE_COM), |_, _| Behavior::Silent);
+    let r = recursor(&w);
+    assert_bogus(&ask(&r, "www.example.com", RType::A).await, 7, "all stale");
+    let asked = w
+        .net
+        .log()
+        .iter()
+        .filter(|s| stale.contains(&s.server.ip().to_string().as_str()))
+        .filter(|s| s.query.questions[0].name == n("www.example.com"))
+        .count();
+    assert!(asked <= 3, "{asked} servers asked for the bogus answer");
+}
+
 #[tokio::test(start_paused = true)]
 async fn hostile_forged_nxdomain_without_proof() {
     let w = world();

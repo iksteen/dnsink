@@ -49,3 +49,7 @@ codegen-units = 1
 
 [workspace]
 exclude = ["fuzz"]
+
+[[example]]
+name = "bench"
+required-features = ["test-util"]

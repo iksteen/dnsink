@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
+use crate::sync::MutexExt;
 use crate::upstream::net::{Network, UdpChannel};
 use crate::wire::{DEFAULT_EDNS_UDP_SIZE, Header, Message, Record};
 
@@ -81,11 +82,26 @@ pub struct Sent {
     pub query: Message,
 }
 
-#[derive(Default)]
 struct State {
     servers: HashMap<SocketAddr, ServerFn>,
     log: Vec<Sent>,
+    logging: bool,
+    queries: u64,
+    latency: Duration,
     bound: HashSet<u16>,
+}
+
+impl Default for State {
+    fn default() -> State {
+        State {
+            servers: HashMap::new(),
+            log: Vec::new(),
+            logging: true,
+            queries: 0,
+            latency: Duration::ZERO,
+            bound: HashSet::new(),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -102,17 +118,16 @@ impl SimNetwork {
     where
         F: Fn(&Message, Proto) -> Behavior + Send + Sync + 'static,
     {
-        self.state.lock().unwrap().servers.insert(addr, Arc::new(f));
+        self.state.locked().servers.insert(addr, Arc::new(f));
     }
 
     pub fn log(&self) -> Vec<Sent> {
-        self.state.lock().unwrap().log.clone()
+        self.state.locked().log.clone()
     }
 
     pub fn queries_to(&self, addr: SocketAddr) -> usize {
         self.state
-            .lock()
-            .unwrap()
+            .locked()
             .log
             .iter()
             .filter(|s| s.server == addr)
@@ -120,12 +135,33 @@ impl SimNetwork {
     }
 
     pub fn clear_log(&self) {
-        self.state.lock().unwrap().log.clear();
+        self.state.locked().log.clear();
+    }
+
+    /// Stop (or resume) logging queries, for long runs such as load tests
+    /// where the log would grow without bound. They are still counted.
+    pub fn set_logging(&self, on: bool) {
+        self.state.locked().logging = on;
+    }
+
+    /// Queries that reached any simulated server, logged or not.
+    pub fn queries_sent(&self) -> u64 {
+        self.state.locked().queries
+    }
+
+    /// Delay every `Behavior::Reply` by `latency`, like a network round
+    /// trip. Explicit `Packets` keep their own delays.
+    pub fn set_latency(&self, latency: Duration) {
+        self.state.locked().latency = latency;
+    }
+
+    fn latency(&self) -> Duration {
+        self.state.locked().latency
     }
 
     /// Mark a local port as taken, as if another process held it.
     pub fn occupy_port(&self, port: u16) {
-        self.state.lock().unwrap().bound.insert(port);
+        self.state.locked().bound.insert(port);
     }
 
     fn dispatch(
@@ -137,13 +173,16 @@ impl SimNetwork {
     ) -> Option<Behavior> {
         let query = Message::parse(raw).ok()?;
         let f = {
-            let mut st = self.state.lock().unwrap();
-            st.log.push(Sent {
-                server,
-                proto,
-                local_port,
-                query: query.clone(),
-            });
+            let mut st = self.state.locked();
+            st.queries += 1;
+            if st.logging {
+                st.log.push(Sent {
+                    server,
+                    proto,
+                    local_port,
+                    query: query.clone(),
+                });
+            }
             st.servers.get(&server)?.clone()
         };
         Some(f(&query, proto))
@@ -167,12 +206,7 @@ pub struct SimUdp {
 
 impl Drop for SimUdp {
     fn drop(&mut self) {
-        self.net
-            .state
-            .lock()
-            .unwrap()
-            .bound
-            .remove(&self.local_port);
+        self.net.state.locked().bound.remove(&self.local_port);
     }
 }
 
@@ -185,7 +219,7 @@ impl UdpChannel for SimUdp {
             None | Some(Behavior::Silent) => return Ok(()),
             Some(Behavior::Reply(msg)) => {
                 let limit = Message::parse(data).map_or(512, |q| udp_limit(&q));
-                vec![SimPacket::new(msg.to_wire(limit))]
+                vec![SimPacket::new(msg.to_wire(limit)).after(self.net.latency())]
             }
             Some(Behavior::Packets(p)) => p,
         };
@@ -215,7 +249,7 @@ impl Network for SimNetwork {
     type Udp = SimUdp;
 
     async fn bind_udp(&self, local_port: u16, server: SocketAddr) -> io::Result<SimUdp> {
-        if !self.state.lock().unwrap().bound.insert(local_port) {
+        if !self.state.locked().bound.insert(local_port) {
             return Err(io::ErrorKind::AddrInUse.into());
         }
         let (tx, rx) = mpsc::unbounded_channel();
@@ -229,12 +263,19 @@ impl Network for SimNetwork {
     }
 
     async fn tcp_exchange(&self, server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
-        if !self.state.lock().unwrap().servers.contains_key(&server) {
+        if !self.state.locked().servers.contains_key(&server) {
             return Err(io::ErrorKind::ConnectionRefused.into());
         }
         match self.dispatch(server, Proto::Tcp, 0, query) {
             None | Some(Behavior::Silent) => std::future::pending().await,
-            Some(Behavior::Reply(msg)) => Ok(msg.to_wire(65535)),
+            Some(Behavior::Reply(msg)) => {
+                // A TCP exchange costs a handshake round trip on top.
+                let latency = self.latency();
+                if !latency.is_zero() {
+                    tokio::time::sleep(latency * 2).await;
+                }
+                Ok(msg.to_wire(65535))
+            }
             Some(Behavior::Packets(p)) => match p.into_iter().next() {
                 Some(p) => {
                     tokio::time::sleep(p.delay).await;

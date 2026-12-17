@@ -3,5 +3,6 @@
 set -eu
 cd "$(dirname "$0")"
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+# --all-features also lints the examples that need the simulator (bench).
+cargo clippy --all-targets --all-features -- -D warnings
 cargo test

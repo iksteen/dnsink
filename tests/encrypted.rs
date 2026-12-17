@@ -12,7 +12,7 @@ use dnsink::server::acl::AccessList;
 use dnsink::server::doh::{self, DohConfig};
 use dnsink::server::tls::{self, CertStore, EncryptedLimits};
 use dnsink::server::{Handler, ServFail, ServerConfig, bind, doq};
-use dnsink::wire::{Class, Header, Message, Name, Question, RData, RType};
+use dnsink::wire::{Class, Edns, EdnsOption, Header, Message, Name, Question, RData, RType};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -618,4 +618,59 @@ async fn post_quantum_key_exchange_is_negotiated() {
         .contains(&group),
         "classical fallback, got {group:?}"
     );
+}
+
+#[tokio::test]
+async fn spoof_quic_clients_validate_their_address_under_load() {
+    // Threshold 0: every new QUIC client gets a Retry first. Real clients
+    // complete it transparently, on DoQ and on HTTP/3.
+    let cert = make_cert();
+    let limits = EncryptedLimits {
+        quic_retry_above_handshakes: 0,
+        ..EncryptedLimits::default()
+    };
+    let s = start(&cert, AccessList::default(), limits).await;
+    let m = timeout(T, doq_ask(s.doq, &cert.der, &query(0, "nas.lan")))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_a(&m), Some(NAS));
+    let ep = quic_client(&cert.der, tls::ALPN_H3);
+    let conn = timeout(T, ep.connect(s.doh3, HOST).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        h3::client::new(h3_quinn::Connection::new(conn))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn padded_queries_get_padded_responses() {
+    let cert = make_cert();
+    let s = start(&cert, AccessList::default(), EncryptedLimits::default()).await;
+    let mut q = Message::parse(&query(0, "nas.lan")).unwrap();
+    q.edns = Some(Edns {
+        options: vec![EdnsOption {
+            code: EdnsOption::PADDING,
+            data: vec![0; 90].into(),
+        }],
+        ..Edns::default()
+    });
+    let q = q.to_wire(512);
+    for (what, m) in [
+        ("dot", dot_ask(s.dot, &cert.der, &q).await.unwrap()),
+        ("doq", doq_ask(s.doq, &cert.der, &q).await.unwrap()),
+    ] {
+        assert_eq!(first_a(&m), Some(NAS), "{what}");
+        assert_eq!(
+            m.to_wire(65535).len() % 468,
+            0,
+            "{what}: padded to 468-byte blocks"
+        );
+        let pad = m.edns.unwrap().option(EdnsOption::PADDING).map(<[u8]>::len);
+        assert!(pad.is_some(), "{what}");
+    }
 }

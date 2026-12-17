@@ -35,6 +35,7 @@ use crate::clock::SharedClock;
 use crate::dnssec::{Budget, DnssecLimits, Ede, root_trust_anchors};
 use crate::server::{ExtendedError, Resolution, ResolveOptions, Resolver};
 use crate::store::Store;
+use crate::sync::MutexExt;
 use crate::upstream::net::Network;
 use crate::upstream::{QueryOptions, UpstreamClient, UpstreamConfig, UpstreamError};
 use crate::wire::rdata::Ds;
@@ -154,11 +155,27 @@ impl Delegation {
     }
 }
 
+/// The next glueless NS name of `deleg` to resolve, within the lookup cap.
+/// Names inside the zone itself can't be resolved without the zone
+/// (circular), so only out-of-zone names qualify.
+fn next_ns_lookup(deleg: &Delegation, looked_up: &[Name], limits: &Limits) -> Option<Name> {
+    if looked_up.len() >= limits.max_ns_lookups_per_delegation {
+        return None;
+    }
+    deleg
+        .ns
+        .iter()
+        .find(|n| !looked_up.contains(n) && !deleg.has_addrs(n) && !n.is_subdomain_of(&deleg.zone))
+        .cloned()
+}
+
 type FlightKey = (Name, RType, bool, bool);
 
 /// Consecutive failures in one address family after which its unknown
 /// servers rank behind known ones (a broken IPv6 route, for example).
 const FAMILY_FAILURE_THRESHOLD: u32 = 3;
+/// Other servers of a zone asked after an answer fails validation.
+const MAX_BOGUS_RETRIES: usize = 2;
 
 fn family(ip: &IpAddr) -> usize {
     usize::from(ip.is_ipv6())
@@ -191,7 +208,7 @@ struct FlightGuard<'a> {
 impl FlightGuard<'_> {
     fn finish(mut self, res: &Resolution) {
         if let Some(key) = self.key.take()
-            && let Some(tx) = self.map.lock().expect("inflight lock").remove(&key)
+            && let Some(tx) = self.map.locked().remove(&key)
         {
             let _ = tx.send(res.clone());
         }
@@ -201,7 +218,7 @@ impl FlightGuard<'_> {
 impl Drop for FlightGuard<'_> {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            self.map.lock().expect("inflight lock").remove(&key);
+            self.map.locked().remove(&key);
         }
     }
 }
@@ -313,12 +330,14 @@ impl<N: Network> Recursor<N> {
             .map(|(_, ip)| *ip)
             .filter(|ip| self.family_ok(ip))
             .collect();
-        for ip in hints.into_iter().take(self.cfg.limits.max_servers_per_zone) {
+        let n = hints.len().min(self.cfg.limits.max_servers_per_zone);
+        for (i, ip) in hints.into_iter().take(n).enumerate() {
             let addr = SocketAddr::new(ip, self.cfg.port);
-            let result = self
-                .upstream
-                .query(addr, &q, QueryOptions { dnssec_ok: true })
-                .await;
+            let opts = QueryOptions {
+                dnssec_ok: true,
+                single_attempt: i + 1 < n,
+            };
+            let result = self.upstream.query(addr, &q, opts).await;
             self.record_family(&ip, result.is_ok());
             let Ok(resp) = result else {
                 continue;
@@ -507,18 +526,19 @@ impl<N: Network> Recursor<N> {
             })
     }
 
-    /// Send one step's query to the zone's servers until one gives a usable
-    /// (non-lame) response. Resolves glueless NS names lazily, a bounded
-    /// number of them.
+    /// Send one step's query to the zone's servers, except `exclude`, until
+    /// one gives a usable (non-lame) response; returns it and the server.
+    /// Resolves glueless NS names lazily, a bounded number of them.
     async fn query_zone(
         &self,
         deleg: &mut Delegation,
         qn: &Name,
         qt: RType,
+        exclude: &[IpAddr],
         ctx: &mut Ctx,
-    ) -> Result<Classified, Fail> {
+    ) -> Result<(Classified, IpAddr), Fail> {
         let limits = &self.cfg.limits;
-        let mut tried: Vec<IpAddr> = Vec::new();
+        let mut tried: Vec<IpAddr> = exclude.to_vec();
         let mut looked_up: Vec<Name> = Vec::new();
         let question = Question {
             name: qn.clone(),
@@ -536,20 +556,45 @@ impl<N: Network> Recursor<N> {
                 }
                 ctx.queries_left -= 1;
                 let addr = SocketAddr::new(ip, self.cfg.port);
-                let result = self
-                    .upstream
-                    .query(addr, &question, QueryOptions { dnssec_ok: true })
-                    .await;
+                // With another server to ask (or an NS name still to look
+                // up), one timeout is enough: moving on beats waiting on a
+                // dead server twice.
+                let more = tried.len() < limits.max_servers_per_zone
+                    && (self.pick_server(deleg, &tried).is_some()
+                        || next_ns_lookup(deleg, &looked_up, limits).is_some());
+                let opts = QueryOptions {
+                    dnssec_ok: true,
+                    single_attempt: more,
+                };
+                let started = tokio::time::Instant::now();
+                let result = self.upstream.query(addr, &question, opts).await;
+                tracing::trace!(
+                    %addr, %qn, %qt, elapsed = ?started.elapsed(),
+                    result = ?result.as_ref().map(|r| (r.message.rcode(), r.via_tcp)),
+                    "upstream query"
+                );
                 self.record_family(&ip, result.is_ok());
                 match result {
                     Ok(resp) => match classify(&resp.message, &deleg.zone, qn, qt) {
                         Classified::Lame => {
-                            tracing::debug!(%addr, zone = %deleg.zone, "lame response");
+                            let m = &resp.message;
+                            tracing::debug!(
+                                %addr,
+                                zone = %deleg.zone,
+                                rcode = ?m.rcode(),
+                                aa = m.header.aa,
+                                answers = m.answers.len(),
+                                authority = m.authorities.len(),
+                                tcp = resp.via_tcp,
+                                "lame response"
+                            );
                             self.upstream.penalize(addr);
                         }
-                        c => return Ok(c),
+                        c => return Ok((c, ip)),
                     },
-                    Err(UpstreamError::Timeout) => {}
+                    Err(UpstreamError::Timeout) => {
+                        tracing::debug!(%addr, zone = %deleg.zone, "timeout");
+                    }
                     Err(e) => {
                         tracing::debug!(%addr, "upstream error: {e}");
                         self.upstream.penalize(addr);
@@ -558,22 +603,10 @@ impl<N: Network> Recursor<N> {
                 continue;
             }
 
-            // No usable address left: resolve one more NS name. Names inside
-            // the zone itself can't be resolved without the zone (circular),
-            // so only out-of-zone names qualify.
-            let Some(ns) = deleg
-                .ns
-                .iter()
-                .find(|n| {
-                    !looked_up.contains(n) && !deleg.has_addrs(n) && !n.is_subdomain_of(&deleg.zone)
-                })
-                .cloned()
-            else {
+            // No usable address left: resolve one more NS name.
+            let Some(ns) = next_ns_lookup(deleg, &looked_up, limits) else {
                 return Err(Fail::NoServers);
             };
-            if looked_up.len() >= limits.max_ns_lookups_per_delegation {
-                return Err(Fail::NoServers);
-            }
             looked_up.push(ns.clone());
             if ctx.depth >= limits.max_subresolution_depth {
                 return Err(Fail::TooDeep);
@@ -612,6 +645,10 @@ impl<N: Network> Recursor<N> {
         let mut minimise = self.cfg.qname_minimisation && qtype != RType::DS;
         let mut reveal = deleg.zone.label_count() + 1;
         let mut steps = 0;
+        // Servers whose final answer failed validation, and why the first
+        // one did (retries see the bogus keys cached without the reason).
+        let mut bogus_from: Vec<IpAddr> = Vec::new();
+        let mut first_ede = None;
         loop {
             let minimised =
                 minimise && reveal < name.label_count() && steps < limits.max_minimise_steps;
@@ -620,7 +657,9 @@ impl<N: Network> Recursor<N> {
             } else {
                 (name.clone(), qtype)
             };
-            match self.query_zone(&mut deleg, &qn, qt, ctx).await? {
+            let exclude = if minimised { &[][..] } else { &bogus_from[..] };
+            let (classified, server) = self.query_zone(&mut deleg, &qn, qt, exclude, ctx).await?;
+            match classified {
                 Classified::Referral(r) => {
                     referrals += 1;
                     if referrals > limits.max_referrals {
@@ -653,6 +692,21 @@ impl<N: Network> Recursor<N> {
                 }
                 Classified::Answer(mut step) | Classified::Negative(mut step) => {
                     self.validate_step(name, qtype, &mut step, ctx).await?;
+                    if step.validation == Validation::Bogus {
+                        first_ede = first_ede.or(step.ede);
+                        step.ede = first_ede;
+                    }
+                    if step.validation == Validation::Bogus && bogus_from.len() < MAX_BOGUS_RETRIES
+                    {
+                        // One server may serve stale or broken signatures
+                        // (sba.gov): ask another before calling it bogus.
+                        // Queries and crypto still come out of the budgets.
+                        bogus_from.push(server);
+                        if self.pick_server(&deleg, &bogus_from).is_some() {
+                            tracing::debug!(%server, %name, ?qtype, "bogus answer, asking another server");
+                            continue;
+                        }
+                    }
                     self.cache.insert(
                         name,
                         qtype,
@@ -832,7 +886,7 @@ impl<N: Network> Resolver for Recursor<N> {
             opts.checking_disabled,
         );
         let waiter = {
-            let mut map = self.inflight.lock().expect("inflight lock");
+            let mut map = self.inflight.locked();
             match map.get(&key) {
                 Some(tx) => Some(tx.subscribe()),
                 None => {

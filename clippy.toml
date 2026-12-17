@@ -1,0 +1,7 @@
+# A panic while a std lock is held poisons it, and unwrapping the lock
+# afterwards panics every later caller: one bug becomes an outage.
+disallowed-methods = [
+    { path = "std::sync::Mutex::lock", reason = "use crate::sync::MutexExt::locked, which survives poisoning" },
+    { path = "std::sync::RwLock::read", reason = "use crate::sync::RwLockExt::read_locked, which survives poisoning" },
+    { path = "std::sync::RwLock::write", reason = "use crate::sync::RwLockExt::write_locked, which survives poisoning" },
+]

@@ -27,6 +27,7 @@ use rrl::{RateLimitConfig, RateLimiter, Verdict};
 
 use crate::clock::SharedClock;
 use crate::overrides::OverrideSet;
+use crate::sync::MutexExt;
 use crate::wire::{
     Class, DEFAULT_EDNS_UDP_SIZE, Edns, EdnsOption, Header, MAX_MESSAGE_LEN, Message,
     MessageBuilder, Name, Opcode, Question, RData, RType, Rcode, Record, Section,
@@ -139,6 +140,9 @@ impl Default for ServerConfig {
 
 /// Maximum CNAME hops followed from an override answer.
 const MAX_OVERRIDE_CNAMES: usize = 8;
+/// Responses to padded queries are padded to a multiple of this many
+/// bytes (RFC 8467 §4.1), so their length says little about the name.
+const RESPONSE_PAD_BLOCK: usize = 468;
 /// TTL of the synthesized RFC 8482 answer to ANY queries.
 const ANY_HINFO_TTL: u32 = 3600;
 
@@ -167,6 +171,8 @@ struct Reply<'a> {
     /// EDNS for the response, if the request used EDNS.
     edns: Option<Edns>,
     limit: usize,
+    /// Pad to `RESPONSE_PAD_BLOCK` (the query was padded).
+    pad: bool,
 }
 
 impl<R: Resolver> Handler<R> {
@@ -212,7 +218,7 @@ impl<R: Resolver> Handler<R> {
     /// Replace the rate limiter if its configuration changed (which resets
     /// the per-client state). Returns whether it was replaced.
     pub fn set_rate_limit(&self, cfg: RateLimitConfig) -> bool {
-        let mut current = self.rrl_config.lock().expect("rrl config lock");
+        let mut current = self.rrl_config.locked();
         if *current == cfg {
             return false;
         }
@@ -262,6 +268,14 @@ impl<R: Resolver> Handler<R> {
                 ..Edns::default()
             }),
             limit,
+            // RFC 7830 asks for padding in reply to a padded query. Over
+            // plain UDP it hides nothing and adds amplification (RFC 8467
+            // §3), so only streams; clients pad only encrypted ones.
+            pad: transport == Transport::Stream
+                && req
+                    .edns
+                    .as_ref()
+                    .is_some_and(|e| e.option(EdnsOption::PADDING).is_some()),
         };
 
         if transport == Transport::Udp {
@@ -425,6 +439,9 @@ impl Reply<'_> {
             edns.as_mut()?.ext_rcode = (rcode.0 >> 4) as u8;
         }
         let mut b = MessageBuilder::new(self.header(rcode), self.limit, edns);
+        if self.pad {
+            b.pad_to(RESPONSE_PAD_BLOCK);
+        }
         // Echo the question exactly as received (keeps the client's 0x20 case).
         if let Some(q) = self.req.question() {
             b.question(q).ok()?;
@@ -504,7 +521,7 @@ mod tests {
 
     impl Resolver for Arc<Fixed> {
         async fn resolve(&self, q: &Question, _: ResolveOptions) -> Resolution {
-            self.seen.lock().unwrap().push(q.clone());
+            self.seen.locked().push(q.clone());
             let mut res = Resolution::rcode(Rcode::NOERROR);
             for i in 0..self.records {
                 res.answers.push(Record {
@@ -595,7 +612,43 @@ mod tests {
         );
         assert_eq!(r.answers[0].rdata, RData::A(Ipv4Addr::new(192, 168, 1, 2)));
         assert_eq!(r.answers[0].ttl, 5);
-        assert!(fixed.seen.lock().unwrap().is_empty());
+        assert!(fixed.seen.locked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn padded_queries_get_padded_responses_on_streams_only() {
+        let (h, _) = handler(1, ServerConfig::default());
+        let padded = Some(Edns {
+            options: vec![EdnsOption {
+                code: EdnsOption::PADDING,
+                data: vec![0; 100].into(),
+            }],
+            ..Edns::default()
+        });
+        for name in ["nas.lan", "nothing.lan", "www.lan"] {
+            let q = query(name, RType::A, padded.clone());
+            let raw = h.handle(&q, ip(LAN), Transport::Stream).await.unwrap();
+            assert_eq!(
+                raw.len() % RESPONSE_PAD_BLOCK,
+                0,
+                "{name}: {} bytes",
+                raw.len()
+            );
+            let r = Message::parse(&raw).unwrap();
+            assert!(r.edns.unwrap().option(EdnsOption::PADDING).is_some());
+            // Plain UDP: no padding, it would only add amplification.
+            let raw = h.handle(&q, ip(LAN), Transport::Udp).await.unwrap();
+            let r = Message::parse(&raw).unwrap();
+            assert!(
+                r.edns.unwrap().option(EdnsOption::PADDING).is_none(),
+                "{name}"
+            );
+        }
+        // An unpadded query gets an unpadded response, stream or not.
+        let q = query("nas.lan", RType::A, Some(Edns::default()));
+        let raw = h.handle(&q, ip(LAN), Transport::Stream).await.unwrap();
+        let r = Message::parse(&raw).unwrap();
+        assert!(r.edns.unwrap().option(EdnsOption::PADDING).is_none());
     }
 
     #[tokio::test]
@@ -612,7 +665,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.answers.len(), 2);
-        assert_eq!(fixed.seen.lock().unwrap()[0].name, n("example.com"));
+        assert_eq!(fixed.seen.locked()[0].name, n("example.com"));
 
         let r = ask(&h, &query("loop1.lan", RType::A, None), LAN, Transport::Udp)
             .await
@@ -707,7 +760,7 @@ mod tests {
             Rcode::REFUSED,
             "overrides are not served to outsiders either"
         );
-        assert!(fixed.seen.lock().unwrap().is_empty());
+        assert!(fixed.seen.locked().is_empty());
     }
 
     #[tokio::test]
@@ -724,7 +777,7 @@ mod tests {
         assert_eq!(r.answers.len(), 1);
         assert_eq!(r.answers[0].rtype(), RType::HINFO);
         assert!(
-            fixed.seen.lock().unwrap().is_empty(),
+            fixed.seen.locked().is_empty(),
             "ANY never reaches the resolver"
         );
     }

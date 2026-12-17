@@ -11,7 +11,8 @@
 # asks for `-static -no-pie`, a fixed-address binary. All objects are
 # position independent (the musl targets default to PIE, cc-rs uses
 # -fPIC), so link a static PIE instead and keep ASLR. zig ignores
-# `-static-pie` but understands `-static -pie`.
+# `-static-pie` but understands `-static -pie`. Its lld warns about
+# rustc's `-Wl,-O1`, which does nothing there: drop it.
 target=${0##*/zig-cc-}
 [ "$target" = "$0" ] && { echo "call through a zig-cc-<target> link" >&2; exit 2; }
 for arg do
@@ -20,6 +21,8 @@ for arg do
         --target=*|-target=*) ;;
         -static-pie) set -- "$@" -static -pie ;;
         -no-pie) set -- "$@" -pie ;;
+        # zig's lld has no optimization levels and warns about them.
+        -Wl,-O1) ;;
         *) set -- "$@" "$arg" ;;
     esac
 done

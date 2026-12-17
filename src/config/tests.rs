@@ -51,7 +51,8 @@ fn defaults_match_the_design() {
         assert!(!c.acl.allows(ip.parse().unwrap()), "{ip}");
     }
     assert_eq!(c.server.rate_limit.ipv4_prefix, 32);
-    assert_eq!(c.server.rate_limit.ipv6_prefix, 64);
+    // Single hosts: an IPv6 LAN is one /64.
+    assert_eq!(c.server.rate_limit.ipv6_prefix, 128);
     assert_eq!(c.recursor.limits, Limits::default());
     assert_eq!(c.recursor.dnssec_limits, DnssecLimits::default());
     assert_eq!(c.recursor.dnssec_limits.max_nsec3_iterations, 50);

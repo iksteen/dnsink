@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use tokio::net::UdpSocket;
-use tokio::sync::Semaphore;
 
+use super::acl::canonical;
+use super::limits::ConnectionLimiter;
 use super::{Handler, Resolver, Transport};
 
 /// Queries larger than this are not legitimate; the excess is cut off and
@@ -15,17 +16,24 @@ const MAX_QUERY_LEN: usize = 4096;
 pub struct UdpConfig {
     /// Queries processed concurrently; beyond this, new queries are dropped.
     pub max_inflight: usize,
+    /// The share of `max_inflight` one client may hold. A query waiting on
+    /// a silent nameserver holds its slot for seconds, so without this one
+    /// client flooding random names would starve every other client.
+    pub max_inflight_per_client: usize,
 }
 
 impl Default for UdpConfig {
     fn default() -> UdpConfig {
-        UdpConfig { max_inflight: 1024 }
+        UdpConfig {
+            max_inflight: 1024,
+            max_inflight_per_client: 64,
+        }
     }
 }
 
 /// Serve queries on `socket` until the task is aborted.
 pub async fn serve<R: Resolver>(socket: Arc<UdpSocket>, handler: Arc<Handler<R>>, cfg: UdpConfig) {
-    let inflight = Arc::new(Semaphore::new(cfg.max_inflight.max(1)));
+    let inflight = ConnectionLimiter::new(cfg.max_inflight, cfg.max_inflight_per_client);
     let mut buf = vec![0u8; MAX_QUERY_LEN];
     loop {
         let (len, peer) = match socket.recv_from(&mut buf).await {
@@ -36,7 +44,7 @@ pub async fn serve<R: Resolver>(socket: Arc<UdpSocket>, handler: Arc<Handler<R>>
                 continue;
             }
         };
-        let Ok(permit) = inflight.clone().try_acquire_owned() else {
+        let Some(permit) = inflight.try_acquire(canonical(peer.ip())) else {
             tracing::debug!("udp overloaded, dropping query from {peer}");
             continue;
         };

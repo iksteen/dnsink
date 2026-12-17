@@ -17,6 +17,7 @@ pub use entry::{Decoded, EncodeError, Entry, RawParts, Validation};
 
 use crate::clock::SharedClock;
 use crate::store::Store;
+use crate::sync::MutexExt;
 use crate::wire::{Class, Name, RData, RType, Rcode, Record};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,7 +268,7 @@ impl Cache {
         if new_cost > budget {
             return false;
         }
-        let mut shard = self.shard(hash).lock().expect("cache shard lock");
+        let mut shard = self.shard(hash).locked();
         if let Some(idx) = shard.find(hash, &key) {
             shard.remove_at(idx);
         }
@@ -290,7 +291,7 @@ impl Cache {
         let key = CacheKey::new(name, rtype, class);
         let hash = self.hasher.hash_one(&key);
         let now = self.now();
-        let mut shard = self.shard(hash).lock().expect("cache shard lock");
+        let mut shard = self.shard(hash).locked();
         let idx = shard.find(hash, &key)?;
         if shard.slots[idx].entry.is_expired(now) {
             shard.remove_at(idx);
@@ -354,17 +355,14 @@ impl Cache {
     pub fn remove(&self, name: &Name, rtype: RType, class: Class) {
         let key = CacheKey::new(name, rtype, class);
         let hash = self.hasher.hash_one(&key);
-        let mut shard = self.shard(hash).lock().expect("cache shard lock");
+        let mut shard = self.shard(hash).locked();
         if let Some(idx) = shard.find(hash, &key) {
             shard.remove_at(idx);
         }
     }
 
     pub fn len(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|s| s.lock().expect("cache shard lock").slots.len())
-            .sum()
+        self.shards.iter().map(|s| s.locked().slots.len()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -373,10 +371,7 @@ impl Cache {
 
     /// Approximate memory charged to the cache.
     pub fn bytes(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|s| s.lock().expect("cache shard lock").bytes)
-            .sum()
+        self.shards.iter().map(|s| s.locked().bytes).sum()
     }
 }
 
@@ -593,7 +588,7 @@ mod tests {
             .shards
             .iter()
             .map(|s| {
-                let s = s.lock().unwrap();
+                let s = s.locked();
                 s.slots
                     .iter()
                     .map(|sl| cost(&sl.key, &sl.entry))

@@ -22,6 +22,7 @@ use thiserror::Error;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::server::acl::canonical;
+use crate::sync::MutexExt;
 use crate::wire::{
     DEFAULT_EDNS_UDP_SIZE, Edns, EdnsOption, Header, Message, Name, Question, Rcode,
 };
@@ -61,6 +62,9 @@ impl Default for UpstreamConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct QueryOptions {
     pub dnssec_ok: bool,
+    /// Give up after one timed-out UDP attempt: the caller has other
+    /// servers to try, which beats waiting on this one again.
+    pub single_attempt: bool,
 }
 
 #[derive(Debug, Error)]
@@ -87,6 +91,13 @@ struct ServerState {
     no_0x20: bool,
     /// Server chokes on EDNS.
     no_edns: bool,
+    /// Server answers FORMERR to the cookie option (RFC 7873 says to
+    /// ignore it): EDNS without cookies.
+    no_cookies: bool,
+    /// Server rejects even the server cookie it just gave us (load-balanced
+    /// backends without a shared secret): send our client cookie only.
+    /// Its echo still proves an answer isn't spoofed.
+    no_server_cookie: bool,
     client_cookie: [u8; 8],
     server_cookie: Option<Box<[u8]>>,
     last_used: Instant,
@@ -98,6 +109,8 @@ impl ServerState {
             srtt: None,
             no_0x20: false,
             no_edns: false,
+            no_cookies: false,
+            no_server_cookie: false,
             client_cookie: rand::rng().random(),
             server_cookie: None,
             last_used: Instant::now(),
@@ -106,6 +119,10 @@ impl ServerState {
 }
 
 const MAX_SRTT: Duration = Duration::from_secs(10);
+/// First UDP timeout for a server whose RTT is unknown (BIND's initial).
+const INITIAL_TIMEOUT: Duration = Duration::from_millis(800);
+/// Shortest UDP timeout, however close the server: room for jitter.
+const MIN_TIMEOUT: Duration = Duration::from_millis(400);
 
 /// A query prepared for sending.
 struct Prepared {
@@ -115,6 +132,7 @@ struct Prepared {
     used_0x20: bool,
     client_cookie: Option<[u8; 8]>,
     expect_server_cookie: bool,
+    sent_server_cookie: bool,
     edns: bool,
 }
 
@@ -122,6 +140,11 @@ enum Check {
     Ok(Message),
     /// Not a response to this query: ignore it, but count it.
     Mismatch,
+    /// Matches in every way (ID, question, exact case) but carries another
+    /// client cookie: discarded like a mismatch (RFC 7873 §5.3). If nothing
+    /// better arrives, the server (or a box in front of it) mangles cookies.
+    ForeignCookie,
+
     /// Right server, port, ID and question, but the 0x20 case or the
     /// cookie is wrong: either a lucky spoof or a quirky server.
     Suspicious(Suspicion),
@@ -131,6 +154,8 @@ enum Check {
 enum Suspicion {
     Case,
     MissingCookie,
+    /// Until the timeout, only answers with another client cookie arrived.
+    ForeignCookie,
 }
 
 enum UdpOutcome {
@@ -158,11 +183,7 @@ impl<N: Network> UpstreamClient<N> {
 
     /// Smoothed round-trip time to `server`, if it has answered before.
     pub fn srtt(&self, server: SocketAddr) -> Option<Duration> {
-        self.servers
-            .lock()
-            .expect("upstream state lock")
-            .get(&server)
-            .and_then(|s| s.srtt)
+        self.servers.locked().get(&server).and_then(|s| s.srtt)
     }
 
     /// Mark `server` as slow or broken (it failed or answered uselessly),
@@ -176,7 +197,7 @@ impl<N: Network> UpstreamClient<N> {
     }
 
     fn with_state<T>(&self, server: SocketAddr, f: impl FnOnce(&mut ServerState) -> T) -> T {
-        let mut map = self.servers.lock().expect("upstream state lock");
+        let mut map = self.servers.locked();
         if !map.contains_key(&server) && map.len() >= self.cfg.max_servers.max(1) {
             // Evict the least recently used server.
             if let Some(oldest) = map.iter().min_by_key(|(_, s)| s.last_used).map(|(k, _)| *k) {
@@ -198,11 +219,19 @@ impl<N: Network> UpstreamClient<N> {
     ) -> Result<Response, UpstreamError> {
         let mut attempts = 0;
         let mut retried_cookie = false;
+        let mut dropped_server_cookie = false;
+        let mut dropped_cookies = false;
+        let mut dropped_0x20 = false;
         let mut retried_edns = false;
         loop {
             let prepared = self.prepare(server, q, opts);
             let started = Instant::now();
-            let outcome = self.udp_attempt(server, &prepared).await?;
+            let wait = if attempts == 0 {
+                self.first_timeout(server)
+            } else {
+                self.cfg.udp_timeout
+            };
+            let outcome = self.udp_attempt(server, &prepared, wait).await?;
             let msg = match outcome {
                 UdpOutcome::Answer(msg) => msg,
                 UdpOutcome::Timeout => {
@@ -210,7 +239,12 @@ impl<N: Network> UpstreamClient<N> {
                         s.srtt = Some((s.srtt.unwrap_or(self.cfg.udp_timeout) * 2).min(MAX_SRTT));
                     });
                     attempts += 1;
-                    if attempts >= self.cfg.udp_attempts.max(1) {
+                    let max = if opts.single_attempt {
+                        1
+                    } else {
+                        self.cfg.udp_attempts.max(1)
+                    };
+                    if attempts >= max {
                         return Err(UpstreamError::Timeout);
                     }
                     continue;
@@ -221,7 +255,28 @@ impl<N: Network> UpstreamClient<N> {
                     }
                     // A wrong case over UDP proves nothing (it may be a
                     // spoof); the TCP answer decides.
-                    return self.tcp(server, &prepared).await;
+                    match self.tcp(server, &prepared).await {
+                        Err(e) if why == Suspicion::ForeignCookie && !dropped_cookies => {
+                            // Same reasoning as for the case below: plain
+                            // queries still demand random ID, port and case.
+                            tracing::debug!(%server, "foreign client cookies and no TCP ({e}), not sending cookies");
+                            self.with_state(server, |s| s.no_cookies = true);
+                            dropped_cookies = true;
+                            continue;
+                        }
+                        Err(e) if why == Suspicion::Case && !dropped_0x20 => {
+                            // No TCP to decide with (iqiyi.com's servers):
+                            // treat it like a server that fails the check.
+                            // A forged packet only gets here by matching the
+                            // random ID, port and question, which plain
+                            // queries still demand.
+                            tracing::debug!(%server, "wrong case and no TCP ({e}), disabling 0x20");
+                            self.with_state(server, |s| s.no_0x20 = true);
+                            dropped_0x20 = true;
+                            continue;
+                        }
+                        r => return r,
+                    }
                 }
                 UdpOutcome::Truncated | UdpOutcome::SpoofSuspected => {
                     return self.tcp(server, &prepared).await;
@@ -230,13 +285,37 @@ impl<N: Network> UpstreamClient<N> {
             self.record_rtt(server, started.elapsed());
             self.learn_cookie(server, &prepared, &msg);
 
-            if msg.rcode() == Rcode::BADCOOKIE && !retried_cookie {
-                // We now hold a fresh server cookie: try once more.
-                retried_cookie = true;
-                continue;
+            if msg.rcode() == Rcode::BADCOOKIE {
+                if !retried_cookie {
+                    // We now hold a fresh server cookie: try once more.
+                    retried_cookie = true;
+                    continue;
+                }
+                if prepared.sent_server_cookie && !dropped_server_cookie {
+                    // It rejects the cookie it just handed out.
+                    tracing::debug!(%server, "server rejects its own cookies, not echoing them");
+                    self.with_state(server, |s| s.no_server_cookie = true);
+                    dropped_server_cookie = true;
+                    continue;
+                }
+                return self.tcp(server, &prepared).await;
             }
-            if msg.rcode() == Rcode::FORMERR && prepared.edns && msg.edns.is_none() && !retried_edns
-            {
+            if msg.rcode() == Rcode::FORMERR && prepared.edns && !retried_edns {
+                if prepared.client_cookie.is_some() && !dropped_cookies {
+                    if prepared.expect_server_cookie {
+                        // It has sent us cookies before, so it knows them: a
+                        // FORMERR now may be forged to switch them off. The
+                        // TCP answer decides.
+                        let r = self.tcp(server, &prepared).await?;
+                        if r.message.rcode() != Rcode::FORMERR {
+                            return Ok(r);
+                        }
+                    }
+                    tracing::debug!(%server, "server rejects the cookie option, not sending it");
+                    self.with_state(server, |s| s.no_cookies = true);
+                    dropped_cookies = true;
+                    continue;
+                }
                 self.with_state(server, |s| s.no_edns = true);
                 retried_edns = true;
                 continue;
@@ -251,14 +330,17 @@ impl<N: Network> UpstreamClient<N> {
     fn prepare(&self, server: SocketAddr, q: &Question, opts: QueryOptions) -> Prepared {
         let mut rng = rand::rng();
         let id: u16 = rng.random();
-        let (no_0x20, no_edns, client_cookie, server_cookie) = self.with_state(server, |s| {
-            (
-                s.no_0x20,
-                s.no_edns,
-                s.client_cookie,
-                s.server_cookie.clone(),
-            )
-        });
+        let (no_0x20, no_edns, no_cookies, echo, client_cookie, server_cookie) =
+            self.with_state(server, |s| {
+                (
+                    s.no_0x20,
+                    s.no_edns,
+                    s.no_cookies,
+                    !s.no_server_cookie,
+                    s.client_cookie,
+                    s.server_cookie.clone(),
+                )
+            });
         let used_0x20 = self.cfg.use_0x20 && !no_0x20;
         let name: Name = if used_0x20 {
             q.name.randomize_case(&mut rng)
@@ -270,13 +352,14 @@ impl<N: Network> UpstreamClient<N> {
             qtype: q.qtype,
             qclass: q.qclass,
         };
-        let use_cookie = self.cfg.use_cookies && !no_edns;
+        let use_cookie = self.cfg.use_cookies && !no_edns && !no_cookies;
+        let sent_server_cookie = use_cookie && echo && server_cookie.is_some();
         let edns = (!no_edns).then(|| Edns {
             udp_size: self.cfg.udp_payload,
             dnssec_ok: opts.dnssec_ok,
             options: if use_cookie {
                 let mut data = client_cookie.to_vec();
-                if let Some(sc) = &server_cookie {
+                if let Some(sc) = server_cookie.as_ref().filter(|_| echo) {
                     data.extend_from_slice(sc);
                 }
                 vec![EdnsOption {
@@ -304,6 +387,7 @@ impl<N: Network> UpstreamClient<N> {
             used_0x20,
             client_cookie: use_cookie.then_some(client_cookie),
             expect_server_cookie: use_cookie && server_cookie.is_some(),
+            sent_server_cookie,
             edns: edns.is_some(),
         }
     }
@@ -326,13 +410,18 @@ impl<N: Network> UpstreamClient<N> {
         &self,
         server: SocketAddr,
         p: &Prepared,
+        wait: Duration,
     ) -> Result<UdpOutcome, UpstreamError> {
         let mut sock = self.bind(server).await?;
         sock.send(&p.bytes).await?;
-        let deadline = Instant::now() + self.cfg.udp_timeout;
+        let deadline = Instant::now() + wait;
         let mut mismatches = 0;
+        let mut foreign_cookie = false;
         loop {
             let (pkt, from) = match timeout_at(deadline, sock.recv()).await {
+                Err(_) if foreign_cookie => {
+                    return Ok(UdpOutcome::Suspicious(Suspicion::ForeignCookie));
+                }
                 Err(_) => return Ok(UdpOutcome::Timeout),
                 Ok(Err(e)) => return Err(e.into()),
                 Ok(Ok(r)) => r,
@@ -348,7 +437,8 @@ impl<N: Network> UpstreamClient<N> {
                 Check::Ok(msg) if msg.header.tc => return Ok(UdpOutcome::Truncated),
                 Check::Ok(msg) => return Ok(UdpOutcome::Answer(msg)),
                 Check::Suspicious(why) => return Ok(UdpOutcome::Suspicious(why)),
-                Check::Mismatch => {
+                Check::Mismatch | Check::ForeignCookie => {
+                    foreign_cookie |= matches!(check, Check::ForeignCookie);
                     mismatches += 1;
                     if mismatches >= self.cfg.spoof_threshold.max(1) {
                         tracing::info!(%server, "possible spoofing attempt, retrying over TCP");
@@ -375,6 +465,10 @@ impl<N: Network> UpstreamClient<N> {
                 self.note_suspicion(server, why);
                 Message::parse(&raw).map_err(|_| UpstreamError::BadResponse)?
             }
+            Check::ForeignCookie => {
+                self.note_suspicion(server, Suspicion::ForeignCookie);
+                Message::parse(&raw).map_err(|_| UpstreamError::BadResponse)?
+            }
             Check::Mismatch => return Err(UpstreamError::BadResponse),
         };
         self.record_rtt(server, started.elapsed());
@@ -383,6 +477,16 @@ impl<N: Network> UpstreamClient<N> {
             message: msg,
             via_tcp: true,
         })
+    }
+
+    /// How long the first UDP attempt to `server` waits: a few smoothed
+    /// RTTs, so a dead server costs little more than a live one takes.
+    fn first_timeout(&self, server: SocketAddr) -> Duration {
+        let max = self.cfg.udp_timeout;
+        match self.srtt(server) {
+            Some(srtt) => (srtt * 4).clamp(MIN_TIMEOUT.min(max), max),
+            None => INITIAL_TIMEOUT.min(max),
+        }
     }
 
     fn record_rtt(&self, server: SocketAddr, sample: Duration) {
@@ -415,6 +519,12 @@ impl<N: Network> UpstreamClient<N> {
             }
             // Re-learn the cookie from scratch next time.
             Suspicion::MissingCookie => s.server_cookie = None,
+            Suspicion::ForeignCookie => {
+                if !s.no_cookies {
+                    tracing::debug!(%server, "server mangles client cookies, not sending them");
+                }
+                s.no_cookies = true;
+            }
         });
     }
 }
@@ -437,7 +547,14 @@ fn check(p: &Prepared, raw: &[u8], strict: bool) -> Check {
     if let Some(ours) = p.client_cookie {
         match msg.edns.as_ref().and_then(|e| e.option(EdnsOption::COOKIE)) {
             // A cookie that isn't ours: not an answer to our query.
-            Some(c) if c.len() < 8 || c[..8] != ours => return Check::Mismatch,
+            Some(c) if c.len() < 8 || c[..8] != ours => {
+                let exact = !p.used_0x20 || q.name.eq_exact(&p.question.name);
+                return if exact {
+                    Check::ForeignCookie
+                } else {
+                    Check::Mismatch
+                };
+            }
             None if p.expect_server_cookie && strict => {
                 return Check::Suspicious(Suspicion::MissingCookie);
             }
@@ -458,7 +575,7 @@ mod tests {
     use std::collections::HashSet;
     use std::net::Ipv4Addr;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const SERVER: &str = "192.0.2.53:53";
 
@@ -708,6 +825,40 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn case_changing_server_without_tcp_loses_0x20() {
+        // Like iqiyi.com's servers: they lowercase the name and refuse TCP,
+        // so the TCP check can't run.
+        let net = SimNetwork::new();
+        net.add_server(server(), |m, proto| match proto {
+            Proto::Udp => {
+                let mut r = good(m);
+                r.questions[0].name = r.questions[0].name.to_lowercase();
+                Behavior::Reply(r)
+            }
+            Proto::Tcp => Behavior::Silent,
+        });
+        let c = client(&net);
+        let name = "www.example-domain.com";
+        let r = c
+            .query(server(), &q(name), QueryOptions::default())
+            .await
+            .unwrap();
+        assert!(!r.via_tcp);
+        assert_eq!(r.message.answers.len(), 1);
+        net.clear_log();
+        c.query(server(), &q(name), QueryOptions::default())
+            .await
+            .unwrap();
+        let log = net.log();
+        assert_eq!(log.len(), 1, "remembered: no TCP attempt");
+        assert!(
+            log[0].query.questions[0]
+                .name
+                .eq_exact(&name.parse().unwrap())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn truncated_answer_retries_over_tcp() {
         let net = SimNetwork::new();
         net.add_server(server(), |m, proto| {
@@ -727,6 +878,70 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn single_attempt_gives_up_after_one_try() {
+        let net = SimNetwork::new();
+        net.add_server(server(), |_, _| Behavior::Silent);
+        let c = client(&net);
+        let started = Instant::now();
+        let opts = QueryOptions {
+            single_attempt: true,
+            ..QueryOptions::default()
+        };
+        let err = c
+            .query(server(), &q("slow.example"), opts)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, UpstreamError::Timeout));
+        assert_eq!(net.queries_to(server()), 1);
+        assert_eq!(started.elapsed(), Duration::from_millis(800));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeouts_follow_the_measured_rtt() {
+        let net = SimNetwork::new();
+        net.set_latency(Duration::from_millis(100));
+        let silent = Arc::new(AtomicBool::new(false));
+        let s = silent.clone();
+        net.add_server(server(), move |m, _| {
+            if s.load(Ordering::Relaxed) {
+                Behavior::Silent
+            } else {
+                Behavior::Reply(good(m))
+            }
+        });
+        let c = client(&net);
+        for _ in 0..8 {
+            c.query(server(), &q("a.example"), QueryOptions::default())
+                .await
+                .unwrap();
+        }
+        let srtt = c.srtt(server()).unwrap();
+        assert!(
+            srtt >= Duration::from_millis(100) && srtt < Duration::from_millis(250),
+            "{srtt:?}"
+        );
+        silent.store(true, Ordering::Relaxed);
+        let opts = QueryOptions {
+            single_attempt: true,
+            ..QueryOptions::default()
+        };
+        let started = Instant::now();
+        c.query(server(), &q("a.example"), opts).await.unwrap_err();
+        assert_eq!(
+            started.elapsed(),
+            (srtt * 4).max(Duration::from_millis(400))
+        );
+        // The timeout doubled the estimate: the next wait is longer.
+        assert_eq!(c.srtt(server()).unwrap(), srtt * 2);
+        let started = Instant::now();
+        c.query(server(), &q("a.example"), opts).await.unwrap_err();
+        assert_eq!(
+            started.elapsed(),
+            (srtt * 8).min(Duration::from_millis(1500))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn timeouts_are_bounded() {
         let net = SimNetwork::new();
         net.add_server(server(), |_, _| Behavior::Silent);
@@ -738,7 +953,8 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, UpstreamError::Timeout));
         assert_eq!(net.queries_to(server()), 2, "udp_attempts");
-        assert_eq!(started.elapsed(), Duration::from_millis(3000));
+        // An unknown server gets the initial timeout, the retry the full one.
+        assert_eq!(started.elapsed(), Duration::from_millis(800 + 1500));
         assert!(
             c.srtt(server()).unwrap() >= Duration::from_secs(3),
             "penalised"
@@ -933,6 +1149,152 @@ mod tests {
         assert!(net.log()[0].query.edns.is_none());
     }
 
+    fn sent_cookie(m: &Message) -> Option<Vec<u8>> {
+        m.edns
+            .as_ref()
+            .and_then(|e| e.option(EdnsOption::COOKIE))
+            .map(<[u8]>::to_vec)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn broken_server_cookies_are_no_longer_echoed() {
+        // Like Rackspace's servers: they hand out a server cookie but
+        // reject every one sent back (backends without a shared secret).
+        let net = SimNetwork::new();
+        net.add_server(server(), |m, p| {
+            let Behavior::Reply(mut r) = cookie_server(m, p) else {
+                unreachable!()
+            };
+            if sent_cookie(m).unwrap().len() > 8 {
+                r.answers.clear();
+                r.set_rcode(Rcode::BADCOOKIE);
+            }
+            Behavior::Reply(r)
+        });
+        let c = client(&net);
+        for name in ["a.example", "b.example"] {
+            let r = c
+                .query(server(), &q(name), QueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(r.message.rcode(), Rcode::NOERROR, "{name}");
+            assert!(!r.via_tcp, "{name}");
+        }
+        net.clear_log();
+        c.query(server(), &q("c.example"), QueryOptions::default())
+            .await
+            .unwrap();
+        let log = net.log();
+        assert_eq!(log.len(), 1, "remembered: one query");
+        assert_eq!(
+            sent_cookie(&log[0].query).unwrap().len(),
+            8,
+            "client cookie only"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cookie_formerr_falls_back_to_edns_without_cookies() {
+        // Like kommersant.ru's servers: FORMERR (with an OPT record) for any
+        // query carrying a cookie, fine with EDNS otherwise.
+        let net = SimNetwork::new();
+        net.add_server(server(), |m, _| {
+            if sent_cookie(m).is_some() {
+                let mut r = reply_to(m);
+                r.header.rcode = Rcode::FORMERR.0 as u8;
+                Behavior::Reply(r)
+            } else {
+                Behavior::Reply(good(m))
+            }
+        });
+        let c = client(&net);
+        let opts = QueryOptions {
+            dnssec_ok: true,
+            ..QueryOptions::default()
+        };
+        let r = c.query(server(), &q("ru.example"), opts).await.unwrap();
+        assert_eq!(r.message.answers.len(), 1);
+        net.clear_log();
+        c.query(server(), &q("ru.example"), opts).await.unwrap();
+        let log = net.log();
+        assert_eq!(log.len(), 1, "remembered");
+        let edns = log[0].query.edns.as_ref().expect("EDNS kept");
+        assert!(edns.dnssec_ok, "DNSSEC still asked for");
+        assert!(edns.option(EdnsOption::COOKIE).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spoof_formerr_from_cookie_server_goes_to_tcp() {
+        let net = SimNetwork::new();
+        net.add_server(server(), cookie_server);
+        let c = client(&net);
+        c.query(server(), &q("a.example"), QueryOptions::default())
+            .await
+            .unwrap();
+        // A forged FORMERR over UDP must not switch cookies off.
+        net.add_server(server(), |m, proto| match proto {
+            Proto::Udp => {
+                let mut r = reply_to(m);
+                r.header.rcode = Rcode::FORMERR.0 as u8;
+                Behavior::Reply(r)
+            }
+            Proto::Tcp => cookie_server(m, proto),
+        });
+        let r = c
+            .query(server(), &q("a.example"), QueryOptions::default())
+            .await
+            .unwrap();
+        assert!(r.via_tcp);
+        assert_eq!(r.message.rcode(), Rcode::NOERROR);
+        net.add_server(server(), cookie_server);
+        net.clear_log();
+        c.query(server(), &q("b.example"), QueryOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            sent_cookie(&net.log()[0].query).unwrap().len(),
+            24,
+            "cookies kept"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn server_mangling_client_cookies_without_tcp_loses_cookies() {
+        // Like shaparak.ir's servers (or a middlebox in front of them): the
+        // answer carries someone else's client cookie, and TCP is dead.
+        let net = SimNetwork::new();
+        net.add_server(server(), |m, proto| match proto {
+            Proto::Udp => {
+                let mut r = good(m);
+                if sent_cookie(m).is_some() {
+                    r.edns.as_mut().unwrap().options.push(EdnsOption {
+                        code: EdnsOption::COOKIE,
+                        data: vec![0x5a; 24].into(),
+                    });
+                }
+                Behavior::Reply(r)
+            }
+            Proto::Tcp => Behavior::Silent,
+        });
+        let c = client(&net);
+        let r = c
+            .query(server(), &q("ir.example"), QueryOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r.message.answers.len(), 1);
+        net.clear_log();
+        c.query(server(), &q("ir.example"), QueryOptions::default())
+            .await
+            .unwrap();
+        let log = net.log();
+        assert_eq!(log.len(), 1, "remembered");
+        assert!(
+            sent_cookie(&log[0].query).is_none(),
+            "no cookie for it any more"
+        );
+        assert!(log[0].query.edns.is_some(), "EDNS kept");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn random_port_retries_when_in_use() {
         let net = SimNetwork::new();
@@ -971,6 +1333,6 @@ mod tests {
                 .unwrap();
             tokio::time::advance(Duration::from_millis(1)).await;
         }
-        assert!(c.servers.lock().unwrap().len() <= 4);
+        assert!(c.servers.locked().len() <= 4);
     }
 }
