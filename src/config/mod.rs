@@ -28,8 +28,10 @@ use crate::overrides::{Action, Override, OverrideSet, Pattern, parse_rdata};
 use crate::recursor::{Limits, RecursorConfig};
 use crate::server::ServerConfig;
 use crate::server::acl::{AccessList, Cidr, DEFAULT_ALLOW};
+use crate::server::doh::DohConfig;
 use crate::server::rrl::RateLimitConfig;
 use crate::server::tcp::TcpConfig;
+use crate::server::tls::EncryptedLimits;
 use crate::server::udp::UdpConfig;
 use crate::store::StoreConfig;
 use crate::upstream::UpstreamConfig;
@@ -73,6 +75,7 @@ pub struct RawConfig {
     pub recursor: RawRecursor,
     pub dnssec: RawDnssec,
     pub cache: RawCache,
+    pub tls: RawTls,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -168,6 +171,41 @@ pub struct RawCache {
     pub infra_disk: Option<Size>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawTls {
+    /// PEM certificate chain and private key, shared by all transports.
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+    pub dot: Option<Vec<String>>,
+    pub doq: Option<Vec<String>>,
+    pub doh: Option<Vec<String>>,
+    pub doh3: Option<Vec<String>>,
+    pub doh_path: Option<String>,
+    pub handshake_timeout: Option<Dur>,
+    pub idle_timeout: Option<Dur>,
+    pub max_connections: Option<usize>,
+    pub max_connections_per_client: Option<usize>,
+    pub max_streams_per_connection: Option<usize>,
+}
+
+/// The encrypted transports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsSettings {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    /// DNS over TLS (TCP).
+    pub dot: Vec<SocketAddr>,
+    /// DNS over QUIC (UDP).
+    pub doq: Vec<SocketAddr>,
+    /// DoH over HTTP/1.1 and HTTP/2 (TCP).
+    pub doh: Vec<SocketAddr>,
+    /// DoH over HTTP/3 (UDP).
+    pub doh3: Vec<SocketAddr>,
+    pub doh_config: DohConfig,
+    pub limits: EncryptedLimits,
+}
+
 // --- the checked result ------------------------------------------------------
 
 /// A validated configuration.
@@ -187,6 +225,8 @@ pub struct Config {
     pub recursor: RecursorConfig,
     /// Disk stores for answers and delegations, if a cache dir is set.
     pub stores: Option<(StoreConfig, StoreConfig)>,
+    /// Encrypted transports, if any are configured.
+    pub tls: Option<TlsSettings>,
     raw: RawConfig,
 }
 
@@ -197,7 +237,7 @@ impl Default for Config {
 }
 
 /// Sections whose changes take effect only after a restart.
-const RESTART_ONLY: &[&str] = &["server", "recursor", "dnssec", "cache"];
+const RESTART_ONLY: &[&str] = &["server", "recursor", "dnssec", "cache", "tls"];
 
 impl Config {
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
@@ -232,6 +272,7 @@ impl Config {
             a.recursor != b.recursor,
             a.dnssec != b.dnssec,
             a.cache != b.cache,
+            strip_tls(&a.tls) != strip_tls(&b.tls),
         ];
         RESTART_ONLY
             .iter()
@@ -239,6 +280,13 @@ impl Config {
             .filter(|(_, c)| *c)
             .map(|(s, _)| *s)
             .collect()
+    }
+
+    /// Where the certificate and key are read from, if TLS is served.
+    pub fn cert_paths(&self) -> Option<(&Path, &Path)> {
+        self.tls
+            .as_ref()
+            .map(|t| (t.cert.as_path(), t.key.as_path()))
     }
 
     /// Take the restart-only settings from `running`: after a reload
@@ -250,6 +298,15 @@ impl Config {
         self.tcp = running.tcp.clone();
         self.recursor = running.recursor.clone();
         self.stores = running.stores.clone();
+        // Listeners stay; the certificate paths may change.
+        self.tls = running.tls.clone().map(|t| match &self.tls {
+            Some(new) => TlsSettings {
+                cert: new.cert.clone(),
+                key: new.key.clone(),
+                ..t
+            },
+            None => t,
+        });
         let r = &running.raw;
         self.raw.server = RawServer {
             rate_limit: self.raw.server.rate_limit.clone(),
@@ -259,10 +316,17 @@ impl Config {
         self.raw.recursor = r.recursor.clone();
         self.raw.dnssec = r.dnssec.clone();
         self.raw.cache = r.cache.clone();
+        self.raw.tls = RawTls {
+            cert: self.raw.tls.cert.clone(),
+            key: self.raw.tls.key.clone(),
+            ..r.tls.clone()
+        };
     }
 
     fn build(raw: RawConfig) -> Result<Config, ConfigError> {
         let listen = listen_addrs(raw.server.listen.as_deref())?;
+        let tls = tls_settings(&raw.tls)?;
+        check_listeners(&listen, tls.as_ref())?;
         let server = server_config(&raw.server)?;
         let (udp, tcp) = listener_configs(&raw.server)?;
         let cookie_secret = raw
@@ -298,42 +362,141 @@ impl Config {
             overrides,
             recursor,
             stores,
+            tls,
             raw,
         })
     }
 }
 
-fn listen_addrs(listen: Option<&[String]>) -> Result<Vec<SocketAddr>, ConfigError> {
-    let key = "server.listen";
-    let default = ["0.0.0.0:53".to_string(), "[::]:53".to_string()];
-    let listen = listen.unwrap_or(&default);
-    if listen.is_empty() {
-        return Err(invalid(key, "no addresses to listen on"));
+fn strip_tls(t: &RawTls) -> RawTls {
+    RawTls {
+        cert: None,
+        key: None,
+        ..t.clone()
     }
-    let mut addrs: Vec<SocketAddr> = Vec::new();
-    for s in listen {
-        let addr: SocketAddr = s.parse().map_err(|_| {
-            invalid(
-                key,
-                format!("`{s}` is not an address:port (IPv6 as [::1]:53)"),
-            )
-        })?;
-        if addr.port() == 0 {
-            return Err(invalid(key, format!("`{s}` needs a port")));
-        }
-        for other in &addrs {
-            let same_family = other.is_ipv4() == addr.is_ipv4();
-            let overlap = *other == addr
-                || (same_family
-                    && other.port() == addr.port()
-                    && (other.ip().is_unspecified() || addr.ip().is_unspecified()));
-            if overlap {
-                return Err(invalid(key, format!("`{addr}` conflicts with `{other}`")));
+}
+
+fn parse_addrs(key: &str, list: &[String]) -> Result<Vec<SocketAddr>, ConfigError> {
+    list.iter()
+        .map(|s| {
+            let addr: SocketAddr = s.parse().map_err(|_| {
+                invalid(
+                    key,
+                    format!("`{s}` is not an address:port (IPv6 as [::1]:53)"),
+                )
+            })?;
+            if addr.port() == 0 {
+                return Err(invalid(key, format!("`{s}` needs a port")));
+            }
+            Ok(addr)
+        })
+        .collect()
+}
+
+fn listen_addrs(listen: Option<&[String]>) -> Result<Vec<SocketAddr>, ConfigError> {
+    let default = ["0.0.0.0:53".to_string(), "[::]:53".to_string()];
+    parse_addrs("server.listen", listen.unwrap_or(&default))
+}
+
+/// No two listeners of one protocol may claim the same address and port
+/// (counting a wildcard as every address of its family).
+fn check_listeners(listen: &[SocketAddr], tls: Option<&TlsSettings>) -> Result<(), ConfigError> {
+    let mut tcp: Vec<(&str, SocketAddr)> = listen.iter().map(|a| ("server.listen", *a)).collect();
+    let mut udp = tcp.clone();
+    if let Some(t) = tls {
+        tcp.extend(t.dot.iter().map(|a| ("tls.dot", *a)));
+        tcp.extend(t.doh.iter().map(|a| ("tls.doh", *a)));
+        udp.extend(t.doq.iter().map(|a| ("tls.doq", *a)));
+        udp.extend(t.doh3.iter().map(|a| ("tls.doh3", *a)));
+    }
+    if tcp.len() + udp.len() == 0 {
+        return Err(invalid("server.listen", "no addresses to listen on"));
+    }
+    for (proto, list) in [("TCP", &tcp), ("UDP", &udp)] {
+        for (i, (key, addr)) in list.iter().enumerate() {
+            for (other_key, other) in &list[..i] {
+                let same_family = other.is_ipv4() == addr.is_ipv4();
+                let overlap = other == addr
+                    || (same_family
+                        && other.port() == addr.port()
+                        && (other.ip().is_unspecified() || addr.ip().is_unspecified()));
+                if overlap {
+                    return Err(invalid(
+                        *key,
+                        format!("`{addr}` conflicts with `{other}` in {other_key} ({proto})"),
+                    ));
+                }
             }
         }
-        addrs.push(addr);
     }
-    Ok(addrs)
+    Ok(())
+}
+
+fn tls_settings(raw: &RawTls) -> Result<Option<TlsSettings>, ConfigError> {
+    let list = |key: &str, v: &Option<Vec<String>>| parse_addrs(key, v.as_deref().unwrap_or(&[]));
+    let dot = list("tls.dot", &raw.dot)?;
+    let doq = list("tls.doq", &raw.doq)?;
+    let doh = list("tls.doh", &raw.doh)?;
+    let doh3 = list("tls.doh3", &raw.doh3)?;
+    let listeners = !(dot.is_empty() && doq.is_empty() && doh.is_empty() && doh3.is_empty());
+    let (cert, key) = match (&raw.cert, &raw.key) {
+        (Some(c), Some(k)) => (c.clone(), k.clone()),
+        (None, None) if !listeners => return Ok(None),
+        (None, None) => {
+            return Err(invalid(
+                "tls",
+                "the encrypted listeners need tls.cert and tls.key",
+            ));
+        }
+        (Some(_), None) => return Err(invalid("tls.key", "missing (tls.cert is set)")),
+        (None, Some(_)) => return Err(invalid("tls.cert", "missing (tls.key is set)")),
+    };
+    let path = raw
+        .doh_path
+        .clone()
+        .unwrap_or_else(|| DohConfig::default().path);
+    if !path.starts_with('/') || path.contains(['?', '#']) || path.contains(char::is_whitespace) {
+        return Err(invalid("tls.doh_path", "must be a path starting with `/`"));
+    }
+    let alt_svc = (!doh.is_empty())
+        .then(|| doh3.first())
+        .flatten()
+        .map(|a| format!("h3=\":{}\"; ma=86400", a.port()));
+    let d = EncryptedLimits::default();
+    let limits = EncryptedLimits {
+        handshake_timeout: raw.handshake_timeout.map_or(d.handshake_timeout, |t| t.0),
+        idle_timeout: raw.idle_timeout.map_or(d.idle_timeout, |t| t.0),
+        max_connections: positive(
+            "tls.max_connections",
+            raw.max_connections.unwrap_or(d.max_connections),
+        )?,
+        max_connections_per_client: positive(
+            "tls.max_connections_per_client",
+            raw.max_connections_per_client
+                .unwrap_or(d.max_connections_per_client),
+        )?,
+        max_streams_per_connection: positive(
+            "tls.max_streams_per_connection",
+            raw.max_streams_per_connection
+                .unwrap_or(d.max_streams_per_connection),
+        )?,
+    };
+    if limits.handshake_timeout.is_zero() || limits.idle_timeout.is_zero() {
+        return Err(invalid(
+            "tls.handshake_timeout/idle_timeout",
+            "must be positive",
+        ));
+    }
+    Ok(Some(TlsSettings {
+        cert,
+        key,
+        dot,
+        doq,
+        doh,
+        doh3,
+        doh_config: DohConfig { path, alt_svc },
+        limits,
+    }))
 }
 
 fn server_config(raw: &RawServer) -> Result<ServerConfig, ConfigError> {

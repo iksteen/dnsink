@@ -24,6 +24,13 @@ pub fn udp(addr: SocketAddr) -> io::Result<UdpSocket> {
     UdpSocket::from_std(s.into())
 }
 
+/// A non-blocking std socket, for QUIC endpoints.
+pub fn udp_std(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    let s = socket(addr, Type::DGRAM, Protocol::UDP)?;
+    s.bind(&addr.into())?;
+    Ok(s.into())
+}
+
 /// Must be called inside a tokio runtime.
 pub fn tcp(addr: SocketAddr) -> io::Result<TcpListener> {
     let s = socket(addr, Type::STREAM, Protocol::TCP)?;

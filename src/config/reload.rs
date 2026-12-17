@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use super::{Config, ConfigError};
+use crate::server::tls::{CertStore, load_certified_key};
 use crate::server::{Handler, Policy, Resolver};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +45,8 @@ pub fn apply<R: Resolver>(handler: &Handler<R>, old: Option<&Config>, new: &Conf
 pub struct Live<R> {
     path: Option<PathBuf>,
     handler: Arc<Handler<R>>,
+    /// The certificate the encrypted transports serve, if running.
+    certs: Option<Arc<CertStore>>,
     state: Mutex<State>,
 }
 
@@ -65,8 +68,32 @@ impl<R: Resolver> Live<R> {
         Live {
             path,
             handler,
+            certs: None,
             state: Mutex::new(State { config, text }),
         }
+    }
+
+    /// Reload `certs` along with the config and when its files change.
+    pub fn with_certs(mut self, certs: Option<Arc<CertStore>>) -> Live<R> {
+        self.certs = certs;
+        self
+    }
+
+    /// Re-read the certificate and key. On error the old ones stay.
+    pub fn reload_certs(&self) -> Result<(), String> {
+        let (Some(certs), Some((cert, key))) = (&self.certs, self.cert_paths()) else {
+            return Ok(());
+        };
+        certs.set(load_certified_key(&cert, &key)?);
+        Ok(())
+    }
+
+    fn cert_paths(&self) -> Option<(PathBuf, PathBuf)> {
+        let state = self.state.lock().expect("config state");
+        state
+            .config
+            .cert_paths()
+            .map(|(c, k)| (c.to_path_buf(), k.to_path_buf()))
     }
 
     pub fn config(&self) -> Config {
@@ -84,6 +111,17 @@ impl<R: Resolver> Live<R> {
             return Ok(Reloaded::Unchanged);
         }
         let new = Config::parse(text)?;
+        // A new certificate path must load before anything changes.
+        if let Some(certs) = &self.certs
+            && let Some((cert, key)) = new.cert_paths()
+            && state.config.cert_paths() != Some((cert, key))
+        {
+            let loaded = load_certified_key(cert, key).map_err(|e| ConfigError::Invalid {
+                key: "tls.cert".into(),
+                msg: e,
+            })?;
+            certs.set(loaded);
+        }
         apply(&self.handler, Some(&state.config), &new);
         let restart_needed = state.config.restart_needed(&new);
         // Keep the restart-only parts as they are running, so a later
@@ -139,6 +177,7 @@ impl<R: Resolver> Live<R> {
             }
         };
         let mut seen = self.file_stamp().await;
+        let mut seen_certs = self.cert_stamp().await;
         let mut next_rotation = tokio::time::Instant::now() + self.config().cookie_rotation;
         let mut tick = tokio::time::interval(poll);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -153,6 +192,14 @@ impl<R: Resolver> Live<R> {
                     if stamp != seen {
                         seen = stamp;
                         self.reload_and_log("config file changed").await;
+                    }
+                    let certs = self.cert_stamp().await;
+                    if certs != seen_certs {
+                        seen_certs = certs;
+                        match self.reload_certs() {
+                            Ok(()) => tracing::info!("certificate reloaded"),
+                            Err(e) => tracing::error!("keeping the current certificate: {e}"),
+                        }
                     }
                 }
                 _ = tokio::time::sleep_until(next_rotation) => {
@@ -169,10 +216,21 @@ impl<R: Resolver> Live<R> {
         }
     }
 
+    /// Modification times and sizes of the certificate and key files.
+    async fn cert_stamp(&self) -> Option<[Option<(SystemTime, u64)>; 2]> {
+        self.certs.as_ref()?;
+        let (cert, key) = self.cert_paths()?;
+        Some([stamp(&cert).await, stamp(&key).await])
+    }
+
     /// Modification time and size of the config file, to notice edits
     /// (including editors that replace the file).
     async fn file_stamp(&self) -> Option<(SystemTime, u64)> {
-        let meta = tokio::fs::metadata(self.path.as_ref()?).await.ok()?;
-        Some((meta.modified().ok()?, meta.len()))
+        stamp(self.path.as_ref()?).await
     }
+}
+
+async fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }

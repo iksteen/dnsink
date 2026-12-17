@@ -7,8 +7,13 @@
 pub mod acl;
 pub mod bind;
 pub mod cookies;
+pub mod doh;
+pub mod doq;
+pub mod limits;
+pub mod quic;
 pub mod rrl;
 pub mod tcp;
+pub mod tls;
 pub mod udp;
 
 use std::future::Future;
@@ -185,6 +190,12 @@ impl<R: Resolver> Handler<R> {
 
     pub fn cookies(&self) -> &ServerCookies {
         &self.cookies
+    }
+
+    /// Whether `client` may use the resolver at all. The encrypted
+    /// transports check this before the handshake.
+    pub fn allows(&self, client: IpAddr) -> bool {
+        self.policy.load().acl.allows(client)
     }
 
     /// The current ACL and overrides.

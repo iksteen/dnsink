@@ -8,8 +8,9 @@ use dnsink::config::reload::Live;
 use dnsink::config::{self, Config};
 use dnsink::recursor::Recursor;
 use dnsink::server::tcp;
+use dnsink::server::tls::{self, CertStore};
 use dnsink::server::udp;
-use dnsink::server::{Handler, bind};
+use dnsink::server::{Handler, bind, doh, doq};
 use dnsink::store::Store;
 use dnsink::upstream::net::RealNetwork;
 use tokio::task::JoinSet;
@@ -98,12 +99,22 @@ fn main() -> ExitCode {
         }
     };
     if args.check {
+        if let Some((cert, key)) = cfg.cert_paths()
+            && let Err(e) = tls::load_certified_key(cert, key)
+        {
+            eprintln!("dnsink: {e}");
+            return ExitCode::from(2);
+        }
         let source = path
             .as_ref()
             .map_or("built-in defaults".into(), |p| p.display().to_string());
         println!(
             "{source}: ok ({} listeners, {} overrides, DNSSEC {})",
-            cfg.listen.len(),
+            cfg.listen.len()
+                + cfg.tls.as_ref().map_or(0, |t| t.dot.len()
+                    + t.doq.len()
+                    + t.doh.len()
+                    + t.doh3.len()),
             cfg.overrides.len(),
             if cfg.recursor.trust_anchors.is_empty() {
                 "off"
@@ -197,7 +208,7 @@ async fn run(path: Option<PathBuf>, text: String, cfg: Config) -> Result<(), Str
                     cfg.udp.clone(),
                 ));
                 tasks.spawn(tcp::serve(tcp_listener, handler.clone(), cfg.tcp.clone()));
-                bound.push(addr.to_string());
+                bound.push(format!("{addr} (udp, tcp)"));
             }
             Err(e) if config::family_unavailable(&addr, &e) => {
                 tracing::warn!("skipping {addr}: IPv6 is not available ({e})");
@@ -205,17 +216,94 @@ async fn run(path: Option<PathBuf>, text: String, cfg: Config) -> Result<(), Str
             Err(e) => return Err(format!("can't listen on {addr}: {e}")),
         }
     }
+    let certs = match &cfg.tls {
+        Some(t) => Some(CertStore::load(&t.cert, &t.key)?),
+        None => None,
+    };
+    if let (Some(t), Some(certs)) = (&cfg.tls, &certs) {
+        let doh_cfg = Arc::new(t.doh_config.clone());
+        let skip = |addr: &std::net::SocketAddr, e: std::io::Error| {
+            if config::family_unavailable(addr, &e) {
+                tracing::warn!("skipping {addr}: IPv6 is not available ({e})");
+                Ok(())
+            } else {
+                Err(format!("can't listen on {addr}: {e}"))
+            }
+        };
+        for &addr in &t.dot {
+            match bind::tcp(addr) {
+                Ok(l) => {
+                    tasks.spawn(tls::serve_dot(
+                        l,
+                        certs.clone(),
+                        handler.clone(),
+                        t.limits.clone(),
+                    ));
+                    bound.push(format!("{addr} (dot)"));
+                }
+                Err(e) => skip(&addr, e)?,
+            }
+        }
+        for &addr in &t.doh {
+            match bind::tcp(addr) {
+                Ok(l) => {
+                    tasks.spawn(doh::serve_https(
+                        l,
+                        certs.clone(),
+                        handler.clone(),
+                        t.limits.clone(),
+                        doh_cfg.clone(),
+                    ));
+                    bound.push(format!("{addr} (doh)"));
+                }
+                Err(e) => skip(&addr, e)?,
+            }
+        }
+        for &addr in &t.doh3 {
+            match bind::udp_std(addr) {
+                Ok(sock) => {
+                    let (c, h, l, d) = (
+                        certs.clone(),
+                        handler.clone(),
+                        t.limits.clone(),
+                        doh_cfg.clone(),
+                    );
+                    tasks.spawn(async move {
+                        if let Err(e) = doh::serve_h3(sock, c, h, l, d).await {
+                            tracing::error!("doh3 on {addr}: {e}");
+                        }
+                    });
+                    bound.push(format!("{addr} (doh3)"));
+                }
+                Err(e) => skip(&addr, e)?,
+            }
+        }
+        for &addr in &t.doq {
+            match bind::udp_std(addr) {
+                Ok(sock) => {
+                    let (c, h, l) = (certs.clone(), handler.clone(), t.limits.clone());
+                    tasks.spawn(async move {
+                        if let Err(e) = doq::serve(sock, c, h, l).await {
+                            tracing::error!("doq on {addr}: {e}");
+                        }
+                    });
+                    bound.push(format!("{addr} (doq)"));
+                }
+                Err(e) => skip(&addr, e)?,
+            }
+        }
+    }
     if bound.is_empty() {
         return Err("no listening addresses could be bound".into());
     }
 
-    let live = Arc::new(Live::new(path, text, cfg, handler));
+    let live = Arc::new(Live::new(path, text, cfg, handler).with_certs(certs));
     tasks.spawn(live.run(CONFIG_POLL));
     tasks.spawn(async move {
         recursor.prime().await;
     });
     tracing::info!(
-        "dnsink {} listening on {} (udp, tcp)",
+        "dnsink {} listening on {}",
         env!("CARGO_PKG_VERSION"),
         bound.join(", ")
     );

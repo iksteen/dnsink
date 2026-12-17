@@ -46,3 +46,10 @@ path = "fuzz_targets/config.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "doh"
+path = "fuzz_targets/doh.rs"
+test = false
+doc = false
+bench = false

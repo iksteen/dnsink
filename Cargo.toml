@@ -10,24 +10,38 @@ test-util = []
 [dependencies]
 arc-swap = "1.9.5"
 bitflags = "2.13.2"
+bytes = "1.12.2"
 crc32fast = "1.5.6"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 hashbrown = { version = "0.17.2", default-features = false }
+http = "1.6.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["server", "http2", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "server", "http2", "server-auto", "http1"] }
 mimalloc = "0.1.52"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
 rand = "0.10.5"
 ring = "0.17"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1.0.230", features = ["derive"] }
 siphasher = "1.0.5"
 socket2 = "0.6.7"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["full"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 toml = { version = "1.2.3", features = ["preserve_order"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [dev-dependencies]
+hyper = { version = "1.13.1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1.22", features = ["client", "tokio", "http2"] }
 proptest = "1.12.0"
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.2", features = ["full", "test-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 
 [profile.release]
 lto = "fat"

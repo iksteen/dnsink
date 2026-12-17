@@ -111,3 +111,22 @@
 # dir = "/var/cache/dnsink"
 # disk = "64MiB"
 # infra_disk = "16MiB"
+
+[tls]
+# Encrypted transports. All share one certificate, reloaded when the
+# files change (e.g. after a renewal). Listener changes need a restart.
+# cert = "/etc/dnsink/tls/fullchain.pem"
+# key = "/etc/dnsink/tls/privkey.pem"
+# DNS over TLS (RFC 7858) and DNS over QUIC (RFC 9250), usually port 853.
+# dot = ["0.0.0.0:853", "[::]:853"]
+# doq = ["0.0.0.0:853", "[::]:853"]
+# DNS over HTTPS (RFC 8484) over HTTP/1.1 and HTTP/2, and over HTTP/3.
+# doh = ["0.0.0.0:443", "[::]:443"]
+# doh3 = ["0.0.0.0:443", "[::]:443"]
+# doh_path = "/dns-query"
+# handshake_timeout = "5s"
+# idle_timeout = "30s"
+# Limits per listener.
+# max_connections = 512
+# max_connections_per_client = 32
+# max_streams_per_connection = 64

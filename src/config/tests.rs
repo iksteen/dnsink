@@ -6,6 +6,7 @@ use super::reload::{Live, Reloaded};
 use super::*;
 use crate::clock::MockClock;
 use crate::overrides::DEFAULT_TTL;
+use crate::server::tls::EncryptedLimits;
 use crate::server::{Handler, Resolution, ResolveOptions, Resolver, Transport};
 use crate::wire::{Class, Header, Message, Name, Question, RData, RType, Rcode};
 
@@ -618,4 +619,175 @@ fn example_config_is_valid_and_its_examples_too() {
     assert_eq!(all.acl, d.acl);
     assert_eq!(all.overrides.default_ttl(), 5);
     assert_eq!(all.overrides.len(), 8);
+    let tls = all.tls.unwrap();
+    assert_eq!(tls.limits, EncryptedLimits::default());
+    assert_eq!(tls.doh_config.path, "/dns-query");
+    assert_eq!(
+        (tls.dot.len(), tls.doq.len(), tls.doh.len(), tls.doh3.len()),
+        (2, 2, 2, 2)
+    );
+}
+
+// --- encrypted transports ------------------------------------------------------
+
+const TLS: &str = r#"
+[tls]
+cert = "/etc/dnsink/cert.pem"
+key = "/etc/dnsink/key.pem"
+dot = ["0.0.0.0:853"]
+doq = ["0.0.0.0:853"]
+doh = ["0.0.0.0:443", "[::]:443"]
+doh3 = ["0.0.0.0:443"]
+idle_timeout = "1m"
+max_connections_per_client = 8
+"#;
+
+#[test]
+fn tls_section() {
+    assert!(Config::default().tls.is_none());
+    let c = Config::parse(TLS).unwrap();
+    let t = c.tls.unwrap();
+    assert_eq!(t.cert, PathBuf::from("/etc/dnsink/cert.pem"));
+    assert_eq!(t.dot.len(), 1);
+    assert_eq!(t.doh.len(), 2);
+    assert_eq!(t.doh_config.path, "/dns-query");
+    assert_eq!(
+        t.doh_config.alt_svc.as_deref(),
+        Some("h3=\":443\"; ma=86400")
+    );
+    assert_eq!(t.limits.idle_timeout, Duration::from_secs(60));
+    assert_eq!(t.limits.max_connections_per_client, 8);
+    assert_eq!(
+        t.limits.handshake_timeout,
+        EncryptedLimits::default().handshake_timeout
+    );
+    // DoH only, no plain DNS.
+    let only = Config::parse(
+        "[server]\nlisten = []\n[tls]\ncert = \"c\"\nkey = \"k\"\ndoh = [\"127.0.0.1:443\"]\n",
+    )
+    .unwrap();
+    assert!(only.listen.is_empty());
+    assert!(
+        only.tls.unwrap().doh_config.alt_svc.is_none(),
+        "no HTTP/3 to advertise"
+    );
+}
+
+#[test]
+fn tls_errors() {
+    let cases: &[(&str, &str)] = &[
+        ("[tls]\ndot = [\"0.0.0.0:853\"]", "tls.cert and tls.key"),
+        ("[tls]\ncert = \"c\"\ndot = [\"0.0.0.0:853\"]", "tls.key"),
+        ("[tls]\nkey = \"k\"", "tls.cert"),
+        (
+            "[tls]\ncert = \"c\"\nkey = \"k\"\ndot = [\"0.0.0.0:53\"]",
+            "conflicts",
+        ),
+        (
+            "[tls]\ncert = \"c\"\nkey = \"k\"\ndoq = [\"[::]:53\"]",
+            "UDP",
+        ),
+        (
+            "[tls]\ncert = \"c\"\nkey = \"k\"\ndot = [\"127.0.0.1:853\"]\ndoh = [\"0.0.0.0:853\"]",
+            "tls.doh",
+        ),
+        (
+            "[tls]\ncert = \"c\"\nkey = \"k\"\ndoh_path = \"dns-query\"",
+            "tls.doh_path",
+        ),
+        (
+            "[tls]\ncert = \"c\"\nkey = \"k\"\ndot = [\"853\"]",
+            "tls.dot",
+        ),
+        (
+            "[tls]\ncert = \"c\"\nkey = \"k\"\nmax_connections = 0",
+            "tls.max_connections",
+        ),
+        ("[server]\nlisten = []", "no addresses"),
+    ];
+    for (text, needle) in cases {
+        let e = err(text);
+        assert!(
+            e.contains(needle),
+            "{text:?}: error {e:?} should mention {needle:?}"
+        );
+    }
+}
+
+struct CertFiles {
+    _dir: tempfile::TempDir,
+    cert: PathBuf,
+    key: PathBuf,
+}
+
+fn cert_files(name: &str) -> CertFiles {
+    let ck = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+    std::fs::write(&cert, ck.cert.pem()).unwrap();
+    std::fs::write(&key, ck.signing_key.serialize_pem()).unwrap();
+    CertFiles {
+        _dir: dir,
+        cert,
+        key,
+    }
+}
+
+fn tls_text(f: &CertFiles, port: u16) -> String {
+    format!(
+        "[tls]\ncert = {:?}\nkey = {:?}\ndot = [\"127.0.0.1:{port}\"]\n",
+        f.cert.display().to_string(),
+        f.key.display().to_string()
+    )
+}
+
+#[tokio::test]
+async fn certificates_reload_with_the_config() {
+    use crate::server::tls::CertStore;
+    let (a, b) = (cert_files("a.test"), cert_files("b.test"));
+    let text = tls_text(&a, 853);
+    let cfg = Config::parse(&text).unwrap();
+    let store = CertStore::load(&a.cert, &a.key).unwrap();
+    let gate = Arc::new(Gate(tokio::sync::Semaphore::new(1)));
+    let h = Arc::new(Handler::new(
+        cfg.server.clone(),
+        cfg.acl.clone(),
+        cfg.overrides.clone(),
+        gate,
+        MockClock::new(1_700_000_000),
+    ));
+    let live = Live::new(None, text.clone(), cfg, h).with_certs(Some(store.clone()));
+    let leaf = |s: &CertStore| s.current().cert[0].clone();
+    let a_leaf = leaf(&store);
+
+    // A new path: loaded; no restart needed.
+    assert_eq!(
+        live.apply_text(&tls_text(&b, 853)).unwrap(),
+        Reloaded::Applied {
+            restart_needed: vec![]
+        }
+    );
+    let b_leaf = leaf(&store);
+    assert_ne!(a_leaf, b_leaf);
+
+    // A broken certificate: the whole reload is refused.
+    std::fs::write(&a.cert, "not a certificate").unwrap();
+    let broken = tls_text(&a, 853).replace("dot", "doh");
+    assert!(live.apply_text(&broken).is_err());
+    assert_eq!(leaf(&store), b_leaf, "still serving B");
+
+    // Renewal in place: the files change, the paths don't.
+    let renewed = rcgen::generate_simple_self_signed(vec!["b.test".to_string()]).unwrap();
+    std::fs::write(&b.cert, renewed.cert.pem()).unwrap();
+    std::fs::write(&b.key, renewed.signing_key.serialize_pem()).unwrap();
+    live.reload_certs().unwrap();
+    assert_ne!(leaf(&store), b_leaf);
+
+    // Listener changes need a restart.
+    assert_eq!(
+        live.apply_text(&tls_text(&b, 8853)).unwrap(),
+        Reloaded::Applied {
+            restart_needed: vec!["tls"]
+        }
+    );
 }

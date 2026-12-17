@@ -1,9 +1,8 @@
 //! Plain DNS over TCP (RFC 7766): length-prefixed messages, pipelined
 //! queries answered as they complete.
 
-use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -12,6 +11,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::time::timeout;
 
 use super::acl::canonical;
+use super::limits::ConnectionLimiter;
 use super::{Handler, Resolver, Transport};
 
 #[derive(Debug, Clone)]
@@ -35,46 +35,9 @@ impl Default for TcpConfig {
     }
 }
 
-/// Connection counts per client address.
-#[derive(Default)]
-struct PerClient(Mutex<HashMap<IpAddr, usize>>);
-
-struct ClientSlot {
-    table: Arc<PerClient>,
-    ip: IpAddr,
-}
-
-impl PerClient {
-    fn acquire(self: &Arc<Self>, ip: IpAddr, max: usize) -> Option<ClientSlot> {
-        let mut map = self.0.lock().expect("tcp client table lock");
-        let count = map.entry(ip).or_insert(0);
-        if *count >= max {
-            return None;
-        }
-        *count += 1;
-        Some(ClientSlot {
-            table: self.clone(),
-            ip,
-        })
-    }
-}
-
-impl Drop for ClientSlot {
-    fn drop(&mut self) {
-        let mut map = self.table.0.lock().expect("tcp client table lock");
-        if let Some(count) = map.get_mut(&self.ip) {
-            *count -= 1;
-            if *count == 0 {
-                map.remove(&self.ip);
-            }
-        }
-    }
-}
-
 /// Accept connections on `listener` until the task is aborted.
 pub async fn serve<R: Resolver>(listener: TcpListener, handler: Arc<Handler<R>>, cfg: TcpConfig) {
-    let connections = Arc::new(Semaphore::new(cfg.max_connections.max(1)));
-    let per_client = Arc::new(PerClient::default());
+    let limiter = ConnectionLimiter::new(cfg.max_connections, cfg.max_connections_per_client);
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(s) => s,
@@ -85,12 +48,8 @@ pub async fn serve<R: Resolver>(listener: TcpListener, handler: Arc<Handler<R>>,
             }
         };
         let ip = canonical(peer.ip());
-        let Ok(conn_permit) = connections.clone().try_acquire_owned() else {
+        let Some(permit) = limiter.try_acquire(ip) else {
             tracing::debug!("tcp connection limit reached, rejecting {peer}");
-            continue;
-        };
-        let Some(slot) = per_client.acquire(ip, cfg.max_connections_per_client) else {
-            tracing::debug!("tcp per-client limit reached, rejecting {peer}");
             continue;
         };
         let _ = stream.set_nodelay(true);
@@ -99,13 +58,12 @@ pub async fn serve<R: Resolver>(listener: TcpListener, handler: Arc<Handler<R>>,
         tokio::spawn(async move {
             let (reader, writer) = stream.into_split();
             serve_connection(reader, writer, ip, handler, &cfg).await;
-            drop(slot);
-            drop(conn_permit);
+            drop(permit);
         });
     }
 }
 
-/// Serve one stream connection. Shared with the TLS transport later.
+/// Serve one stream connection (plain TCP, or DoT over TLS).
 pub async fn serve_connection<R, Rd, Wr>(
     mut reader: Rd,
     mut writer: Wr,
