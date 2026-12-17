@@ -13,9 +13,10 @@ use std::sync::{Arc, Mutex};
 
 use hashbrown::HashTable;
 
-pub use entry::{Decoded, EncodeError, Entry, Validation};
+pub use entry::{Decoded, EncodeError, Entry, RawParts, Validation};
 
 use crate::clock::SharedClock;
+use crate::store::Store;
 use crate::wire::{Class, Name, RData, RType, Rcode, Record};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +143,11 @@ pub struct Cache {
     shards: Box<[Mutex<Shard>]>,
     hasher: RandomState,
     clock: SharedClock,
+    /// Disk store behind the memory cache, if configured.
+    store: Option<Arc<Store>>,
+    /// Skip entries from the store that were never validated (written
+    /// while validation was off), so they can't bypass it now.
+    store_requires_validation: bool,
 }
 
 impl Cache {
@@ -151,7 +157,31 @@ impl Cache {
             shards: (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect(),
             hasher: RandomState::new(),
             clock,
+            store: None,
+            store_requires_validation: false,
         }
+    }
+
+    /// A cache that writes new entries behind to `store` and falls back to
+    /// it on misses ([`Cache::lookup_or_load`]).
+    pub fn with_store(cfg: CacheConfig, clock: SharedClock, store: Arc<Store>) -> Cache {
+        Cache {
+            store: Some(store),
+            ..Cache::new(cfg, clock)
+        }
+    }
+
+    /// Ignore stored entries whose validation state is Indeterminate.
+    pub fn require_validation_from_store(&mut self, on: bool) {
+        self.store_requires_validation = on;
+    }
+
+    fn accept_from_store(&self, entry: &Entry) -> bool {
+        !(self.store_requires_validation && entry.validation() == Validation::Indeterminate)
+    }
+
+    pub fn store(&self) -> Option<&Arc<Store>> {
+        self.store.as_ref()
     }
 
     /// Current cache time in seconds (monotonic).
@@ -218,7 +248,11 @@ impl Cache {
         let Ok(entry) = Entry::encode(name, rcode, sections, validation, negative, now, ttl) else {
             return false;
         };
-        self.insert_entry(CacheKey::new(name, rtype, class), entry)
+        let key = CacheKey::new(name, rtype, class);
+        if let Some(store) = &self.store {
+            store.put(&key, &entry, now);
+        }
+        self.insert_entry(key, entry)
     }
 
     /// Store an already encoded entry (also used when loading from disk).
@@ -278,6 +312,43 @@ impl Cache {
     ) -> Option<Decoded> {
         let entry = self.get(name, rtype, class)?;
         entry.decode(name, rtype, self.now(), dnssec_ok).ok()
+    }
+
+    /// Fill memory from the disk store, up to the memory budget. Blocking.
+    /// Returns the number of entries loaded.
+    pub fn warm_from_store(&self) -> usize {
+        let Some(store) = &self.store else {
+            return 0;
+        };
+        let mut n = 0;
+        store.load_all(self.now(), |key, entry| {
+            n += usize::from(self.accept_from_store(&entry) && self.insert_entry(key, entry));
+        });
+        n
+    }
+
+    /// [`Cache::lookup`], falling back to the disk store on a miss. An
+    /// entry found on disk is promoted back into memory.
+    pub async fn lookup_or_load(
+        &self,
+        name: &Name,
+        rtype: RType,
+        class: Class,
+        dnssec_ok: bool,
+    ) -> Option<Decoded> {
+        if let Some(d) = self.lookup(name, rtype, class, dnssec_ok) {
+            return Some(d);
+        }
+        let store = self.store.as_ref()?;
+        let key = CacheKey::new(name, rtype, class);
+        let now = self.now();
+        let entry = store
+            .get(&key, now)
+            .await
+            .filter(|e| self.accept_from_store(e))?;
+        let decoded = entry.decode(name, rtype, now, dnssec_ok).ok()?;
+        self.insert_entry(key, entry);
+        Some(decoded)
     }
 
     pub fn remove(&self, name: &Name, rtype: RType, class: Class) {

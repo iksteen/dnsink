@@ -20,8 +20,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rand::RngExt;
@@ -34,6 +34,7 @@ use crate::cache::{Cache, CacheConfig, Validation};
 use crate::clock::SharedClock;
 use crate::dnssec::{Budget, DnssecLimits, Ede, root_trust_anchors};
 use crate::server::{ExtendedError, Resolution, ResolveOptions, Resolver};
+use crate::store::Store;
 use crate::upstream::net::Network;
 use crate::upstream::{QueryOptions, UpstreamClient, UpstreamConfig, UpstreamError};
 use crate::wire::rdata::Ds;
@@ -250,6 +251,31 @@ impl<N: Network> Recursor<N> {
             signature_checks: AtomicU64::new(0),
             cfg,
         }
+    }
+
+    /// A recursor whose answer and infra caches write behind to disk
+    /// stores (and read back from them, see [`Recursor::warm_caches`]).
+    pub fn with_stores(
+        cfg: RecursorConfig,
+        net: N,
+        clock: SharedClock,
+        answers: Arc<Store>,
+        infra: Arc<Store>,
+    ) -> Recursor<N> {
+        let mut cache = Cache::with_store(cfg.cache.clone(), clock.clone(), answers);
+        // Delegations are never validated; answers are when validating.
+        cache.require_validation_from_store(!cfg.trust_anchors.is_empty());
+        Recursor {
+            cache,
+            infra: Cache::with_store(cfg.infra_cache.clone(), clock.clone(), infra),
+            ..Recursor::new(cfg, net, clock)
+        }
+    }
+
+    /// Load both caches from their disk stores. Blocking: run it on the
+    /// blocking pool (or before serving).
+    pub fn warm_caches(&self) -> (usize, usize) {
+        (self.cache.warm_from_store(), self.infra.warm_from_store())
     }
 
     pub fn cache(&self) -> &Cache {
@@ -654,7 +680,11 @@ impl<N: Network> Recursor<N> {
             if ctx.stack.contains(&key) {
                 return Err(Fail::Cycle);
             }
-            if let Some(d) = self.cache.lookup(name, qtype, Class::IN, true) {
+            if let Some(d) = self
+                .cache
+                .lookup_or_load(name, qtype, Class::IN, true)
+                .await
+            {
                 let next = if d.rcode != Rcode::NOERROR || has_soa(&d.authorities) {
                     None
                 } else {

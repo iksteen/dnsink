@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 dnsink = { path = ".." }
+crc32fast = "1.5"
 
 [[bin]]
 name = "parse_message"
@@ -28,6 +29,13 @@ bench = false
 [[bin]]
 name = "dnssec"
 path = "fuzz_targets/dnssec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "segment"
+path = "fuzz_targets/segment.rs"
 test = false
 doc = false
 bench = false

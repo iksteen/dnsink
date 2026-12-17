@@ -35,6 +35,10 @@ Implementation follows the phased plan in `PLAN.md` (test-first, security featur
 - `src/cache/`: the in-memory response cache. `entry.rs` is the compact encoding shared with the future disk store: one `Box<[u8]>` of length-prefixed wire records per cached response, owner elided when it equals the query name, `u16` section offsets, bitflags for negative/validation state. Record TTLs are capped to the entry lifetime at encode time and counted down at decode time. `mod.rs` shards entries into slot vectors indexed by a `hashbrown::HashTable<u32>` (one copy of each key), hashed with randomly keyed SipHash, evicted with CLOCK under a byte budget (default 32 MiB). Cache time is monotonic seconds, never wall time.
   - Negative answers are cached for min(SOA TTL, SOA MINIMUM), capped at 1 h, and not at all without a SOA. Bogus answers live at most 60 s. SERVFAIL is never cached.
   - `tests/cache_size.rs` counts real heap bytes per entry with a counting allocator on the Cloudflare benchmark mix and fails above 420 bytes (currently about 260). Keep it the only test in that file.
+- `src/store/`: the disk store behind the caches, an append-only segment log. `segment.rs` is the format: a versioned header, then frames of `len | crc32 | payload`, where a payload is the cache key, wall-clock stored/expiry times and the entry's raw parts in the shared encoding. It is parsed like network input: a torn tail is cut off, a CRC mismatch skips the frame, a segment of another version is left alone, and `Entry::from_disk` checks offsets and records before anything is decoded.
+  - `Store` keeps an in-memory index (keyed SipHash of the cache key → segment, offset, length, expiry; reads re-check the key, so collisions are misses). One writer thread owns all segment writes: `put` never blocks and drops writes when the queue is full. The writer batches, flushes, then publishes to the index. It also expires entries, rewrites mostly dead segments and deletes the oldest segments over the byte budget. Reads go through `spawn_blocking`.
+  - Disk times are unix seconds. Entries are rebased onto the monotonic cache clock on load, with record TTLs counted down in place.
+  - `Cache::with_store` writes every insert behind; `lookup_or_load` falls back to disk on a miss and promotes the hit to memory; `warm_from_store` fills memory at startup. The recursor persists answers and the infra cache in separate stores (`Recursor::with_stores`, `warm_caches`). Bogus and short-lived (< 60 s) entries are never written. A validating recursor ignores stored answers that were never validated.
 - `src/dnssec/`: pure validation primitives over parsed records (crypto via ring, no I/O).
   - `crypto.rs`: RSA (1024–8192 bits), ECDSA P-256/P-384 and Ed25519, plus key tags and DS digests. Any other algorithm, digest type or key size counts as unsupported, which makes the zone insecure, never bogus.
   - `canonical.rs`: RFC 4034 §6 canonical form and signed data. Names are lowercased per RFC 6840, so NSEC's next name is left alone. Types we keep opaque are used as received.
@@ -65,14 +69,14 @@ Every parser of untrusted bytes needs a "never panics" proptest and a fuzz targe
 
 ```sh
 cargo build                      # debug build
-cargo run -- <args>              # run the resolver
+cargo run -- [listen-addr [cache-dir]]   # run the resolver (default 127.0.0.1:5353, memory-only cache)
 cargo test                       # all tests
 cargo test <name_substring>      # tests whose path contains the substring
 cargo test -- --exact mod::test  # one exact test
 cargo clippy --all-targets -- -D warnings
 cargo fmt                        # format (cargo fmt --check in CI)
 ./ci.sh                          # fmt check + clippy -D warnings + tests; must pass before a phase is done
-cargo +nightly fuzz run parse_message -- -max_total_time=60   # needs cargo-fuzz; targets: parse_message, parse_name, dnssec
+cargo +nightly fuzz run parse_message -- -max_total_time=60   # needs cargo-fuzz; targets: parse_message, parse_name, dnssec, segment
 cargo build --release --target x86_64-unknown-linux-musl   # static release build (ring's C via clang, see .cargo/config.toml)
 cargo build --release --target aarch64-unknown-linux-musl  # same, for ARM boards (needs an aarch64 linker)
 ```

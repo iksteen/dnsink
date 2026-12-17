@@ -119,6 +119,48 @@ fn encode_record(
     Ok(())
 }
 
+/// An entry's encoded records and header fields, as the disk store keeps
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawParts<R> {
+    pub records: R,
+    pub authority_start: u16,
+    pub additional_start: u16,
+    pub rcode: u8,
+    pub flags: u8,
+}
+
+/// Subtract `elapsed` from every record TTL in an encoded record list, in
+/// place. `None` if the list is malformed.
+fn count_down(records: &mut [u8], elapsed: u32) -> Option<()> {
+    let mut pos = 0;
+    while pos < records.len() {
+        let len = u16::from_be_bytes([*records.get(pos)?, *records.get(pos + 1)?]) as usize;
+        let body = records.get_mut(pos + 2..pos + 2 + len)?;
+        let mut i = 1;
+        if *body.first()? & OWNER_PRESENT != 0 {
+            // An uncompressed wire name: labels up to the root label.
+            loop {
+                let l = *body.get(i)? as usize;
+                i += 1;
+                if l == 0 {
+                    break;
+                }
+                if l > 63 {
+                    return None;
+                }
+                i += l;
+            }
+        }
+        // type (2), class (2), then the TTL.
+        let ttl_bytes = body.get_mut(i + 4..i + 8)?;
+        let ttl = u32::from_be_bytes(ttl_bytes.try_into().ok()?).saturating_sub(elapsed);
+        ttl_bytes.copy_from_slice(&ttl.to_be_bytes());
+        pos += 2 + len;
+    }
+    Some(())
+}
+
 impl Entry {
     /// Encode a response to a question for `qname`. `ttl` is the lifetime
     /// of the entry, already capped by the cache's policy; record TTLs are
@@ -193,6 +235,57 @@ impl Entry {
     /// Size of the record data, for memory accounting.
     pub fn data_len(&self) -> usize {
         self.records.len()
+    }
+
+    /// The raw parts, for the disk store.
+    pub fn raw_parts(&self) -> RawParts<&[u8]> {
+        RawParts {
+            records: &self.records,
+            authority_start: self.authority_start,
+            additional_start: self.additional_start,
+            rcode: self.rcode,
+            flags: self.flags.bits(),
+        }
+    }
+
+    /// Rebuild an entry from parts read back from disk, rebased onto the
+    /// current cache clock: stored at `now` with `ttl` seconds left, every
+    /// record TTL counted down by the `elapsed` seconds since it was
+    /// stored. `None` if the parts are inconsistent (the data is not
+    /// trusted: a corrupt or tampered file must not cause a panic).
+    pub fn from_disk(
+        parts: RawParts<Box<[u8]>>,
+        elapsed: u32,
+        now: u32,
+        ttl: u32,
+    ) -> Option<Entry> {
+        let RawParts {
+            mut records,
+            authority_start,
+            additional_start,
+            rcode,
+            flags,
+        } = parts;
+        let len = records.len();
+        if len > u16::MAX as usize
+            || authority_start as usize > len
+            || additional_start < authority_start
+            || additional_start as usize > len
+            || rcode > 0x0f
+            || flags & !EntryFlags::all().bits() != 0
+        {
+            return None;
+        }
+        count_down(&mut records, elapsed)?;
+        Some(Entry {
+            records,
+            authority_start,
+            additional_start,
+            stored_at: now,
+            ttl,
+            rcode,
+            flags: EntryFlags::from_bits_retain(flags),
+        })
     }
 
     /// Decode for a response to `qname` at cache time `now`. Without

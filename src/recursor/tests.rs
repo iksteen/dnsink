@@ -824,3 +824,132 @@ async fn a_dead_address_family_is_avoided() {
     );
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
 }
+
+// --- disk store ------------------------------------------------------------
+
+mod disk {
+    use super::*;
+    use crate::store::{Store, StoreConfig};
+    use std::path::Path;
+
+    const T0: u64 = 1_700_000_000;
+
+    fn stores(dir: &Path, clock: SharedClock) -> (Arc<Store>, Arc<Store>) {
+        let open = |sub: &str| Store::open(StoreConfig::new(dir.join(sub)), clock.clone()).unwrap();
+        (open("answers"), open("infra"))
+    }
+
+    fn with_stores(
+        net: &SimNetwork,
+        cfg: RecursorConfig,
+        dir: &Path,
+        t: u64,
+    ) -> Recursor<SimNetwork> {
+        let clock: SharedClock = MockClock::new(t);
+        let (answers, infra) = stores(dir, clock.clone());
+        Recursor::with_stores(cfg, net.clone(), clock, answers, infra)
+    }
+
+    fn flush(r: &Recursor<SimNetwork>) {
+        r.cache().store().unwrap().flush();
+        r.infra_cache().store().unwrap().flush();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answers_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = world();
+        {
+            let r = with_stores(&net, config(), dir.path(), T0);
+            assert_eq!(
+                addrs(&ask(&r, "www.example.com", RType::A).await),
+                [ip("192.0.2.80")]
+            );
+            ask(&r, "nonexistent.example.com", RType::A).await;
+            flush(&r);
+        }
+        net.clear_log();
+        // A minute later, without warming: misses fall back to disk.
+        let r = with_stores(&net, config(), dir.path(), T0 + 60);
+        let res = ask(&r, "WWW.example.com", RType::A).await;
+        assert_eq!(addrs(&res), [ip("192.0.2.80")]);
+        assert_eq!(
+            res.answers[0].ttl, 240,
+            "TTL counted down across the restart"
+        );
+        assert!(res.answers[0].name.eq_exact(&n("WWW.example.com")));
+        assert_eq!(
+            ask(&r, "nonexistent.example.com", RType::A).await.rcode,
+            Rcode::NXDOMAIN
+        );
+        assert!(net.log().is_empty(), "no upstream queries: {:?}", net.log());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn warming_restores_delegations() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = world();
+        {
+            let r = with_stores(&net, config(), dir.path(), T0);
+            ask(&r, "www.example.com", RType::A).await;
+            flush(&r);
+        }
+        net.clear_log();
+        let r = with_stores(&net, config(), dir.path(), T0 + 60);
+        let (answers, infra) = r.warm_caches();
+        assert!(answers > 0 && infra > 0, "{answers} {infra}");
+        // A new name in a known zone goes straight to its server.
+        ask(&r, "ns1.example.com", RType::A).await;
+        assert_eq!(net.log().len(), 1);
+        assert_eq!(net.log()[0].server, sa(EXAMPLE_COM));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_answers_are_not_served_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = world();
+        {
+            let r = with_stores(&net, config(), dir.path(), T0);
+            ask(&r, "www.example.com", RType::A).await;
+            flush(&r);
+        }
+        net.clear_log();
+        let r = with_stores(&net, config(), dir.path(), T0 + 301);
+        r.warm_caches();
+        assert_eq!(
+            addrs(&ask(&r, "www.example.com", RType::A).await),
+            [ip("192.0.2.80")]
+        );
+        assert_eq!(
+            net.queries_to(sa(EXAMPLE_COM)),
+            1,
+            "re-resolved; delegation still known"
+        );
+        assert_eq!(net.queries_to(sa(ROOT)), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unvalidated_answers_are_not_loaded_by_a_validating_recursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = world();
+        {
+            let r = with_stores(&net, config(), dir.path(), T0);
+            ask(&r, "www.example.com", RType::A).await;
+            flush(&r);
+        }
+        let validating = RecursorConfig {
+            trust_anchors: crate::dnssec::root_trust_anchors(),
+            ..config()
+        };
+        let r = with_stores(&net, validating, dir.path(), T0 + 60);
+        let (answers, infra) = r.warm_caches();
+        assert_eq!(answers, 0);
+        assert!(infra > 0, "delegations are never validated and still load");
+        assert!(
+            r.cache()
+                .lookup_or_load(&n("www.example.com"), RType::A, Class::IN, false)
+                .await
+                .is_none()
+        );
+    }
+}
