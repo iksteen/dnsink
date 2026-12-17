@@ -21,6 +21,7 @@ Implementation follows the phased plan in `PLAN.md` (test-first, security featur
 
 - `src/lib.rs` holds everything; `src/main.rs` only wires it together (allocator, logging, runtime). The crate is `#![forbid(unsafe_code)]`.
 - `src/wire/`: the DNS codec. `Reader` is a bounds-checked cursor over a whole message (compression pointers must point strictly backwards, at most 32 per name). `Message::parse` turns bytes into owned types. `MessageBuilder` serializes under a size limit: it compresses names, reserves room for the OPT record, sets TC when the question/answer/authority sections overflow, and supports checkpoint/rollback to drop whole RRsets. `Name` compares case-insensitively; use `eq_exact` for 0x20 checks.
+- `src/overrides/`: local overrides. `Pattern` parses and matches whole-label wildcards with a DP matcher (O(tokens × labels), no backtracking). `OverrideSet` indexes exact names in a hash map and wildcard patterns by their rightmost literal label, with each bucket pre-sorted by `Specificity`.
 - `fuzz/`: cargo-fuzz targets, a separate crate excluded from the workspace.
 
 Every parser of untrusted bytes needs a "never panics" proptest and a fuzz target. Tests for hostile input are named `hostile_*`.
@@ -89,6 +90,8 @@ cargo build --release --target aarch64-unknown-linux-musl  # same, for ARM board
 - When several overrides match the same name, the most specific one wins, ranked by these rules in order:
   1. An exact name (no wildcards) beats any wildcard pattern.
   2. Fewer wildcard tokens beats more.
-  3. Narrower tokens beat broader ones: `*` before `?` before `**` before `??`.
-  4. Any remaining tie goes to the pattern listed first in the config.
+  3. Narrower tokens beat broader ones: `*` before `?` before `**` before `??`. With several tokens, the pattern whose broadest token is narrower wins, then the next broadest, and so on.
+  4. More literal (non-wildcard) labels beat fewer: `**.example.com` beats `**.com`.
+  5. Any remaining tie goes to the pattern listed first in the config.
+- An override owns its names. A query for a type the override has no records for gets NODATA, never an upstream answer, so a blocked name can't be reached through its real AAAA. A CNAME override answers every type, and resolution continues at the target.
 - Answers from local overrides carry a very low TTL: 5 seconds by default. A global setting changes the default, and each override can set its own TTL. Clients then re-query soon after a local network change instead of keeping a stale answer cached. Don't reuse upstream-style TTLs or the resolver cache's TTL policy for override answers.
