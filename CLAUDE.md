@@ -28,10 +28,14 @@ Implementation follows the phased plan in `PLAN.md` (test-first, security featur
   - Outsiders get REFUSED (subject to the rate limiter on UDP). ANY gets a synthesized RFC 8482 HINFO and never reaches the resolver.
   - A response that overflows the size limit is sent empty with TC set, not partially filled.
   - The rate limiter tracks single hosts by default (`/32`, `/64`), not `/24`: on a LAN a whole office shares one `/24`. Clients with a valid server cookie get a separate bucket with a 10× larger limit.
-- `tests/server.rs`: end-to-end tests against real listeners on localhost.
+- `src/upstream/`: the outgoing query client (`UpstreamClient::query`, iterative, RD=0). `net::Network` is the I/O seam: `RealNetwork` uses real sockets, `sim::SimNetwork` simulates servers. Per-server state (smoothed RTT, 0x20 support, EDNS support, cookies) lives in a bounded table.
+  - A wrong 0x20 case over UDP only moves that query to TCP. 0x20 is disabled for a server only when its TCP answer has the wrong case too, so a spoofer can never switch it off.
+  - A server that once sent a server cookie and then answers without one is treated the same way: retry over TCP, and re-learn the cookie.
+- `src/sim/`: the simulated DNS network, compiled for unit tests and with the `test-util` feature. Servers are closures `Fn(&Message, Proto) -> Behavior` that can reply, send hostile packets (spoofed source, wrong ID, delays) or stay silent; every query is logged. Use `#[tokio::test(start_paused = true)]` so timeouts are instant and deterministic.
+- `tests/server.rs`: end-to-end tests against real listeners on localhost. `tests/upstream_live.rs` talks to a real root server and is `#[ignore]`d; run it with `cargo test --test upstream_live -- --ignored`.
 - `fuzz/`: cargo-fuzz targets, a separate crate excluded from the workspace.
 
-Every parser of untrusted bytes needs a "never panics" proptest and a fuzz target. Tests for hostile input are named `hostile_*`, amplification defences `amplification_*`.
+Every parser of untrusted bytes needs a "never panics" proptest and a fuzz target. Tests for hostile input are named `hostile_*`, amplification defences `amplification_*`, anti-spoofing `spoof_*`.
 
 ## Commands
 

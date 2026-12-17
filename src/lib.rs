@@ -4,4 +4,7 @@
 pub mod clock;
 pub mod overrides;
 pub mod server;
+#[cfg(any(test, feature = "test-util"))]
+pub mod sim;
+pub mod upstream;
 pub mod wire;

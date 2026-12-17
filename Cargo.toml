@@ -3,6 +3,10 @@ name = "dnsink"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Exposes the simulated network (dnsink::sim) to integration tests.
+test-util = []
+
 [dependencies]
 mimalloc = "0.1.52"
 rand = "0.10.5"
@@ -14,6 +18,7 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [dev-dependencies]
 proptest = "1.12.0"
+tokio = { version = "1.54.2", features = ["full", "test-util"] }
 
 [profile.release]
 lto = "fat"
