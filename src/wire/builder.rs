@@ -32,6 +32,15 @@ impl Encoder {
         }
     }
 
+    /// Uncompressed, appending to an existing buffer (for scratch reuse).
+    pub(crate) fn uncompressed_into(buf: Vec<u8>) -> Encoder {
+        Encoder {
+            buf,
+            names: None,
+            journal: Vec::new(),
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.buf.len()
     }

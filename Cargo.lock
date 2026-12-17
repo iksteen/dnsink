@@ -124,6 +124,8 @@ dependencies = [
 name = "dnsink"
 version = "0.1.0"
 dependencies = [
+ "bitflags",
+ "hashbrown",
  "mimalloc",
  "proptest",
  "rand",

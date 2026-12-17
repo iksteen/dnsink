@@ -8,7 +8,7 @@ mod error;
 mod header;
 mod message;
 mod name;
-mod rdata;
+pub mod rdata;
 mod reader;
 mod types;
 

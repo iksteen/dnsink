@@ -416,6 +416,13 @@ impl RData {
         }
     }
 
+    /// Append uncompressed wire-format RDATA to `buf`.
+    pub fn encode_into(&self, buf: &mut Vec<u8>) {
+        let mut enc = Encoder::uncompressed_into(std::mem::take(buf));
+        self.encode(&mut enc);
+        *buf = enc.into_bytes();
+    }
+
     /// Uncompressed wire-format RDATA.
     pub fn to_wire(&self) -> Vec<u8> {
         let mut enc = Encoder::uncompressed();
