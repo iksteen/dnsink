@@ -1,7 +1,7 @@
-//! Signature verification, key tags and DS digests (via ring).
+//! Signature verification, key tags and DS digests (via aws-lc-rs).
 
-use ring::digest;
-use ring::signature::{self, RsaPublicKeyComponents, UnparsedPublicKey};
+use aws_lc_rs::digest;
+use aws_lc_rs::signature::{self, RsaPublicKeyComponents, UnparsedPublicKey};
 
 use crate::wire::Name;
 use crate::wire::rdata::Dnskey;
@@ -125,7 +125,7 @@ pub fn verify(
     let result = match algorithm {
         ALG_RSASHA1 | ALG_RSASHA1_NSEC3 | ALG_RSASHA256 | ALG_RSASHA512 => {
             let (e, n) = rsa_components(public_key).ok_or(CryptoError::Unsupported)?;
-            // ring verifies 1024..=8192-bit moduli; smaller keys are as
+            // aws-lc-rs verifies 1024..=8192-bit moduli; smaller keys are as
             // good as unsigned and treated like an unknown algorithm.
             let bits = n
                 .iter()
@@ -150,7 +150,7 @@ pub fn verify(
             if public_key.len() != len {
                 return Err(CryptoError::Unsupported);
             }
-            // DNSSEC stores x || y; ring wants the uncompressed SEC1 point.
+            // DNSSEC stores x || y; aws-lc-rs wants the uncompressed SEC1 point.
             let mut point = Vec::with_capacity(len + 1);
             point.push(4);
             point.extend_from_slice(public_key);

@@ -32,7 +32,7 @@ Implementation follows the phased plan in `PLAN.md` (test-first, security featur
     - `tls.rs`: `CertStore` is the rustls cert resolver for every transport, swapped via `ArcSwap`, so a renewed certificate reaches DoT, DoH and DoQ without a restart. Each transport builds its own rustls config for its ALPN (`dot`, `h2`/`http/1.1`, `h3`, `doq`). QUIC is TLS 1.3 only, with no 0-RTT (replayable). `accept_tls` and `quic::accept` drop clients outside the ACL before the handshake (`Handler::allows`), then apply `limits::ConnectionLimiter` and a handshake timeout. DoT reuses `tcp::serve_connection` over the TLS stream.
     - `doh.rs`: one `respond` for HTTP/1.1 and HTTP/2 (hyper `auto`) and HTTP/3 (h3). It handles GET `?dns=` (unpadded base64url) and POST `application/dns-message`, with 404/400/405/413/415/414 errors. Responses carry `Cache-Control: max-age=<min TTL>` and an `Alt-Svc` header when HTTP/3 is served. Requests time out after the idle timeout; an idle HTTP/2 connection gets a graceful shutdown.
     - `doq.rs` (RFC 9250): one query per bidi stream, length-prefixed, ended by the client's FIN. A non-zero message ID closes the connection with `DOQ_PROTOCOL_ERROR`.
-    - rustls uses ring. Its ring provider is deprecated for lacking post-quantum key exchange; the alternative, aws-lc-rs, needs a CMake C build, so ring stays for now.
+    - Crypto is aws-lc-rs everywhere (rustls, quinn, DNSSEC, the sim signer); ring is not in the tree, and must not come back. rustls's `prefer-post-quantum` makes the hybrid X25519MLKEM768 key exchange the first choice (tests assert it is negotiated), with classical groups kept for older clients.
   - Responses to responses (QR=1) and unparseable headers are dropped silently; a parseable header with a broken body gets FORMERR.
   - `Resolution::extended_error` becomes an EDE option (RFC 8914) for EDNS clients.
   - Outsiders get REFUSED (subject to the rate limiter on UDP). ANY gets a synthesized RFC 8482 HINFO and never reaches the resolver.
@@ -48,7 +48,7 @@ Implementation follows the phased plan in `PLAN.md` (test-first, security featur
   - `Store` keeps an in-memory index (keyed SipHash of the cache key → segment, offset, length, expiry; reads re-check the key, so collisions are misses). One writer thread owns all segment writes: `put` never blocks and drops writes when the queue is full. The writer batches, flushes, then publishes to the index. It also expires entries, rewrites mostly dead segments and deletes the oldest segments over the byte budget. Reads go through `spawn_blocking`.
   - Disk times are unix seconds. Entries are rebased onto the monotonic cache clock on load, with record TTLs counted down in place.
   - `Cache::with_store` writes every insert behind; `lookup_or_load` falls back to disk on a miss and promotes the hit to memory; `warm_from_store` fills memory at startup. The recursor persists answers and the infra cache in separate stores (`Recursor::with_stores`, `warm_caches`). Bogus and short-lived (< 60 s) entries are never written. A validating recursor ignores stored answers that were never validated.
-- `src/dnssec/`: pure validation primitives over parsed records (crypto via ring, no I/O).
+- `src/dnssec/`: pure validation primitives over parsed records (crypto via aws-lc-rs, no I/O).
   - `crypto.rs`: RSA (1024–8192 bits), ECDSA P-256/P-384 and Ed25519, plus key tags and DS digests. Any other algorithm, digest type or key size counts as unsupported, which makes the zone insecure, never bogus.
   - `canonical.rs`: RFC 4034 §6 canonical form and signed data. Names are lowercased per RFC 6840, so NSEC's next name is left alone. Types we keep opaque are used as received.
   - `verify.rs`: verifies one RRset against one zone's keys and caps the TTLs.
@@ -87,13 +87,18 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt                        # format (cargo fmt --check in CI)
 ./ci.sh                          # fmt check + clippy -D warnings + tests; must pass before a phase is done
 cargo +nightly fuzz run parse_message -- -max_total_time=60   # needs cargo-fuzz; targets: parse_message, parse_name, dnssec, segment, config, doh
-cargo build --release --target x86_64-unknown-linux-musl   # static release build (ring's C via clang, see .cargo/config.toml)
-cargo build --release --target aarch64-unknown-linux-musl  # same, for ARM boards (needs an aarch64 linker)
+cargo build --release --target x86_64-unknown-linux-musl   # static-pie release build; needs `zig` (see below)
+cargo build --release --target aarch64-unknown-linux-musl  # same, for ARM boards; test with qemu-aarch64-static
+cargo build --release                                      # glibc build: needs only a host C compiler
 ```
 
 ## Architecture guidelines
 
-- **Target:** static Rust binaries linked against musl, with mimalloc as the `#[global_allocator]`. musl's own malloc is slow under concurrent load, so never drop mimalloc on musl builds.
+- **Target:** static Rust binaries linked against musl, with mimalloc as the `#[global_allocator]`. musl's own malloc is slow under concurrent load, so never drop mimalloc on musl builds. A glibc build is the fallback if the musl build ever breaks; a working, future-proof product comes before static linking.
+  - **musl toolchain:** aws-lc and mimalloc are C. For the musl targets, `.cargo/config.toml` compiles and links with zig (`tools/zig-cc`, via `zig-cc-<target>` links). Its bundled musl headers keep glibc out, since glibc 2.38+ headers leave `__isoc23_*` symbols that musl lacks. It needs no cross toolchain.
+    - The wrapper drops cc-rs's `--target=` and turns off UBSan: zig enables it at `-O0`, and aws-lc's jitterentropy is built at `-O0`.
+    - It links a static PIE (rustc asks for `-no-pie` when `link-self-contained=no`), so the binary keeps ASLR. Check new builds with `file`: they must say `static-pie linked`.
+    - After changing the wrapper, `cargo clean -p aws-lc-sys -p libmimalloc-sys --target <t>`: cargo doesn't notice a script change.
 - **Runtime:** fully async on tokio, multi-threaded. Never block a runtime thread. Disk I/O and CPU-heavy work such as bulk DNSSEC validation go to `spawn_blocking`, or are designed to be non-blocking. Upstream queries, client listeners (UDP, TCP, DoH) and cache maintenance are all tasks.
 - **Scale:** one design has to work from a home network (a Raspberry Pi-class box, a handful of clients) up to a small business (hundreds of clients). The defaults should be frugal (memory, threads, disk). Larger deployments use the same code paths with higher limits. There is no separate mode or code path for them.
 - **Network service:** dnsink listens on LAN interfaces and serves many clients, not only localhost. It must not become an open resolver: answer only clients from the allowed networks. With no configuration, the allowed networks are loopback (`127.0.0.0/8`, `::1`), RFC 1918 private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), IPv6 ULA (`fc00::/7`) and link-local (`169.254.0.0/16`, `fe80::/10`). Any other client is refused. The shared address space `100.64.0.0/10` (carrier-grade NAT, Tailscale) is left out of the defaults on purpose.

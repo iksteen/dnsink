@@ -59,13 +59,12 @@ impl Default for EncryptedLimits {
     }
 }
 
-/// rustls backed by ring, like the DNSSEC code. rustls deprecated this
-/// provider because ring has no post-quantum key exchange; its
-/// alternative, aws-lc-rs, needs a CMake C build that the static musl
-/// targets avoid. Revisit when ring gains ML-KEM.
-#[allow(deprecated)]
+/// rustls backed by aws-lc-rs, which offers the hybrid post-quantum key
+/// exchange X25519MLKEM768 and, with the `prefer-post-quantum` feature,
+/// prefers it, so recorded traffic stays safe from a future quantum
+/// computer. Classical groups remain for clients without it.
 pub fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// Load a PEM certificate chain and private key.
@@ -219,4 +218,24 @@ pub async fn serve_dot<R: Resolver>(
         },
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::NamedGroup;
+
+    #[test]
+    fn post_quantum_key_exchange_is_preferred() {
+        let groups: Vec<NamedGroup> = provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            groups.first(),
+            Some(&NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
+        assert!(
+            groups.contains(&NamedGroup::X25519),
+            "classical fallback kept"
+        );
+    }
 }

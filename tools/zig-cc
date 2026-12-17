@@ -1,0 +1,26 @@
+#!/bin/sh
+# C compiler (and linker) for the static musl targets: zig's clang with
+# zig's bundled musl headers and libc, so no musl cross toolchain is
+# needed and glibc headers never leak into a musl build. Invoked through
+# the per-target links next to this file, e.g. zig-cc-aarch64-linux-musl.
+# cc-rs passes Rust's target triple (`--target=aarch64-unknown-linux-musl`),
+# which zig spells differently; drop it in favour of ours. zig also turns
+# on UBSan for unoptimised C (aws-lc builds jitterentropy at -O0), whose
+# runtime a Rust binary doesn't link: switch it off.
+# As linker: without its own start files (link-self-contained=no) rustc
+# asks for `-static -no-pie`, a fixed-address binary. All objects are
+# position independent (the musl targets default to PIE, cc-rs uses
+# -fPIC), so link a static PIE instead and keep ASLR. zig ignores
+# `-static-pie` but understands `-static -pie`.
+target=${0##*/zig-cc-}
+[ "$target" = "$0" ] && { echo "call through a zig-cc-<target> link" >&2; exit 2; }
+for arg do
+    shift
+    case "$arg" in
+        --target=*|-target=*) ;;
+        -static-pie) set -- "$@" -static -pie ;;
+        -no-pie) set -- "$@" -pie ;;
+        *) set -- "$@" "$arg" ;;
+    esac
+done
+exec zig cc -target "$target" -fno-sanitize=all "$@"

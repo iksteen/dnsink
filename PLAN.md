@@ -20,7 +20,7 @@ Decisions taken (record them in `CLAUDE.md` in phase 0):
   - `Transport` trait for upstream I/O, with a real UDP/TCP implementation and a simulated network
 - **No unsafe code:** `#![forbid(unsafe_code)]` in the crate.
 - **Parsers never panic on input:** every parser of untrusted bytes (wire codec, disk loader, config) gets a proptest "never panics" test, plus a `cargo-fuzz` target under `fuzz/`.
-- **Check docs first:** look up current crate APIs with Context7 before using them, especially quinn, h3, hyper, rustls and ring.
+- **Check docs first:** look up current crate APIs with Context7 before using them, especially quinn, h3, hyper, rustls and aws-lc-rs.
 
 ## Crate layout (target)
 
@@ -44,7 +44,7 @@ fuzz/              cargo-fuzz targets
 
 Main dependencies:
 - tokio, mimalloc, rand
-- ring: DNSSEC crypto and HMAC. Pure-ish and musl-friendly. Ed448 is unsupported, so it is treated as an unknown algorithm, which RFC 4035 says makes the zone insecure.
+- aws-lc-rs: all crypto (DNSSEC, TLS, QUIC), replacing ring after phase 10 for post-quantum TLS key exchange (X25519MLKEM768). Ed448 is unsupported, so it is treated as an unknown algorithm, which RFC 4035 says makes the zone insecure.
 - rustls with tokio-rustls, quinn, h3 with h3-quinn, hyper with hyper-util
 - siphasher (RFC 9018 cookies)
 - serde with toml, tracing, thiserror
@@ -158,7 +158,7 @@ Then implement:
 Write tests first:
 - Canonical form and RRset ordering (RFC 4034 §6)
 - Signature verification against the published RFC test vectors: RFC 5702 (RSA/SHA-256 and SHA-512), RFC 6605 (ECDSA), RFC 8080 (Ed25519)
-- Signed test zones generated inside the simulated network (signed with ring in test code). Covers secure, insecure (unsigned delegation), bogus (bad signature, expired signature, missing DS), NSEC and NSEC3 denial, and wildcard expansion proofs.
+- Signed test zones generated inside the simulated network (signed with aws-lc-rs in test code). Covers secure, insecure (unsigned delegation), bogus (bad signature, expired signature, missing DS), NSEC and NSEC3 denial, and wildcard expansion proofs.
 - KeyTrap and NSEC3 attacks as named tests:
   - Colliding key tags
   - Many RRSIGs per RRset
@@ -208,7 +208,7 @@ Write tests first: integration tests with rcgen self-signed certificates, one pe
 The ACL and the shared pipeline apply to every transport. Plus a certificate reload test.
 
 Then implement:
-- rustls with ring as the crypto provider
+- rustls with aws-lc-rs as the crypto provider, post-quantum key exchange preferred
 - Certificate and key paths from config, reloaded through phase 9
 - Per-transport connection and stream limits
 

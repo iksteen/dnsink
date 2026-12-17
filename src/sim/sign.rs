@@ -1,10 +1,12 @@
 //! Signing simulated zones (DNSKEY, RRSIG, NSEC or NSEC3), for DNSSEC
-//! tests. Keys are Ed25519 or ECDSA P-256, generated with ring.
+//! tests. Keys are Ed25519 or ECDSA P-256, generated with aws-lc-rs.
 
 use std::sync::Arc;
 
-use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair,
+};
 
 use super::zone::Zone;
 use crate::dnssec::canonical::signed_data;
@@ -58,7 +60,7 @@ impl SigningKey {
         let rng = SystemRandom::new();
         let doc =
             EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).expect("keygen");
-        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, doc.as_ref(), &rng)
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, doc.as_ref())
             .expect("pkcs8");
         SigningKey {
             dnskey: Dnskey {

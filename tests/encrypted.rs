@@ -153,9 +153,17 @@ fn first_a(m: &Message) -> Option<Ipv4Addr> {
 }
 
 fn client_config(trust: &CertificateDer<'static>, alpn: &[u8]) -> rustls::ClientConfig {
+    client_config_with(tls::provider(), trust, alpn)
+}
+
+fn client_config_with(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    trust: &CertificateDer<'static>,
+    alpn: &[u8],
+) -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(trust.clone()).unwrap();
-    let mut cfg = rustls::ClientConfig::builder_with_provider(tls::provider())
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)
@@ -562,5 +570,52 @@ async fn hostile_slow_handshake_is_cut_off() {
         dot_ask(s.dot, &cert.der, &query(1, "nas.lan"))
             .await
             .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn post_quantum_key_exchange_is_negotiated() {
+    let cert = make_cert();
+    let s = start(&cert, AccessList::default(), EncryptedLimits::default()).await;
+    for (addr, alpn) in [(s.dot, tls::ALPN_DOT), (s.doh, tls::ALPN_H2)] {
+        let conn = tls_connect(addr, &cert.der, alpn).await.unwrap();
+        let group = conn
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|g| g.name());
+        assert_eq!(
+            group,
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "{}",
+            String::from_utf8_lossy(alpn)
+        );
+    }
+    // A client without post-quantum support still gets in, classically.
+    let mut classical = (*tls::provider()).clone();
+    classical
+        .kx_groups
+        .retain(|g| g.name() != rustls::NamedGroup::X25519MLKEM768);
+    let cfg = client_config_with(Arc::new(classical), &cert.der, tls::ALPN_DOT);
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+    let tcp = TcpStream::connect(s.dot).await.unwrap();
+    let conn = connector
+        .connect(ServerName::try_from(HOST).unwrap(), tcp)
+        .await
+        .unwrap();
+    let group = conn
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .map(|g| g.name());
+    let group = group.unwrap();
+    assert!(
+        [
+            rustls::NamedGroup::X25519,
+            rustls::NamedGroup::secp384r1,
+            rustls::NamedGroup::secp256r1
+        ]
+        .contains(&group),
+        "classical fallback, got {group:?}"
     );
 }

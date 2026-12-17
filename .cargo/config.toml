@@ -1,6 +1,20 @@
-# ring compiles C and assembly. For the static musl targets, use clang as
-# the C compiler so no musl-gcc cross toolchain is needed. A CC_<target>
-# variable in the environment still takes precedence.
+# Static musl builds, x86_64 and aarch64, with zig as the C toolchain
+# (tools/zig-cc): C code (aws-lc, mimalloc) is compiled against zig's
+# bundled musl headers, never the host's glibc, and zig links the binary
+# with its musl libc, start files and libunwind. No musl or aarch64 cross
+# toolchain is needed, only `zig` on PATH. A CC_<target> variable in the
+# environment still takes precedence for the C code.
 [env]
-CC_x86_64_unknown_linux_musl = { value = "clang", force = false }
-CC_aarch64_unknown_linux_musl = { value = "clang", force = false }
+CC_x86_64_unknown_linux_musl = { value = "tools/zig-cc-x86_64-linux-musl", relative = true, force = false }
+AR_x86_64_unknown_linux_musl = { value = "tools/zig-ar", relative = true, force = false }
+CC_aarch64_unknown_linux_musl = { value = "tools/zig-cc-aarch64-linux-musl", relative = true, force = false }
+AR_aarch64_unknown_linux_musl = { value = "tools/zig-ar", relative = true, force = false }
+
+# Rust's own musl start files and libc would clash with zig's.
+[target.x86_64-unknown-linux-musl]
+linker = "tools/zig-cc-x86_64-linux-musl"
+rustflags = ["-C", "link-self-contained=no"]
+
+[target.aarch64-unknown-linux-musl]
+linker = "tools/zig-cc-aarch64-linux-musl"
+rustflags = ["-C", "link-self-contained=no"]

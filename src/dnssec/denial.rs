@@ -8,7 +8,7 @@
 //! NSEC3 chains with more iterations than allowed make the answer
 //! insecure without being hashed at all.
 
-use ring::digest;
+use aws_lc_rs::digest;
 
 use super::encoding::base32hex_decode;
 use super::{Budget, DnssecLimits, Ede, Outcome};
