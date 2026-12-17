@@ -22,9 +22,16 @@ Implementation follows the phased plan in `PLAN.md` (test-first, security featur
 - `src/lib.rs` holds everything; `src/main.rs` only wires it together (allocator, logging, runtime). The crate is `#![forbid(unsafe_code)]`.
 - `src/wire/`: the DNS codec. `Reader` is a bounds-checked cursor over a whole message (compression pointers must point strictly backwards, at most 32 per name). `Message::parse` turns bytes into owned types. `MessageBuilder` serializes under a size limit: it compresses names, reserves room for the OPT record, sets TC when the question/answer/authority sections overflow, and supports checkpoint/rollback to drop whole RRsets. `Name` compares case-insensitively; use `eq_exact` for 0x20 checks.
 - `src/overrides/`: local overrides. `Pattern` parses and matches whole-label wildcards with a DP matcher (O(tokens × labels), no backtracking). `OverrideSet` indexes exact names in a hash map and wildcard patterns by their rightmost literal label, with each bucket pre-sorted by `Specificity`.
+- `src/clock.rs`: the `Clock` trait. Anything time-based (rate limits, cookies, TTLs) takes a `SharedClock`, so tests use `MockClock`.
+- `src/server/`: the client-facing side. `Handler::handle` is the pipeline shared by every transport: parse → cookies → rate limit (UDP only) → ACL → sanity checks → overrides (following CNAME overrides) → `Resolver` → response shaping. `Resolver` is the seam to the recursor; `ServFail` is the stub until phase 6. `udp.rs` and `tcp.rs` are thin listeners; `tcp::serve_connection` works on any `AsyncRead`/`AsyncWrite` pair so TLS can reuse it.
+  - Responses to responses (QR=1) and unparseable headers are dropped silently; a parseable header with a broken body gets FORMERR.
+  - Outsiders get REFUSED (subject to the rate limiter on UDP). ANY gets a synthesized RFC 8482 HINFO and never reaches the resolver.
+  - A response that overflows the size limit is sent empty with TC set, not partially filled.
+  - The rate limiter tracks single hosts by default (`/32`, `/64`), not `/24`: on a LAN a whole office shares one `/24`. Clients with a valid server cookie get a separate bucket with a 10× larger limit.
+- `tests/server.rs`: end-to-end tests against real listeners on localhost.
 - `fuzz/`: cargo-fuzz targets, a separate crate excluded from the workspace.
 
-Every parser of untrusted bytes needs a "never panics" proptest and a fuzz target. Tests for hostile input are named `hostile_*`.
+Every parser of untrusted bytes needs a "never panics" proptest and a fuzz target. Tests for hostile input are named `hostile_*`, amplification defences `amplification_*`.
 
 ## Commands
 
