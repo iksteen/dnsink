@@ -106,6 +106,12 @@
 # max_nsec3_hashes = 64
 # NSEC3 chains with more iterations are treated as unsigned (RFC 9276).
 # max_nsec3_iterations = 50
+# Nameserver addresses that dnsink looks up itself and that fail validation
+# (say the nameservers' own zone let its signatures expire) are refused, so
+# zones served by them fail. With this on, they're used as a last resort,
+# once every other address is exhausted. Answers from those servers are
+# still validated; glue is unsigned and never affected.
+# bogus_nameserver_fallback = false
 
 [cache]
 # memory = "32MiB"

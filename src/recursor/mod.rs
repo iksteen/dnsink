@@ -92,6 +92,10 @@ pub struct RecursorConfig {
     /// validation off.
     pub trust_anchors: Vec<Ds>,
     pub dnssec_limits: DnssecLimits,
+    /// Use nameserver addresses that fail validation, once every other
+    /// address and NS name of the zone is exhausted. Off: a zone whose
+    /// nameservers' own zone has broken signatures fails to resolve.
+    pub bogus_nameserver_fallback: bool,
 }
 
 impl Default for RecursorConfig {
@@ -111,6 +115,7 @@ impl Default for RecursorConfig {
             upstream: UpstreamConfig::default(),
             trust_anchors: root_trust_anchors(),
             dnssec_limits: DnssecLimits::default(),
+            bogus_nameserver_fallback: false,
         }
     }
 }
@@ -517,29 +522,42 @@ impl<N: Network> Recursor<N> {
             .iter()
             .map(|(_, ip)| *ip)
             .filter(|ip| !tried.contains(ip) && self.family_ok(ip))
-            .min_by_key(|ip| {
-                let srtt = self
-                    .upstream
-                    .srtt(SocketAddr::new(*ip, self.cfg.port))
-                    .unwrap_or_else(|| self.unknown_rtt(ip));
-                (srtt, rng.random::<u32>())
-            })
+            .min_by_key(|ip| (self.rtt_estimate(ip), rng.random::<u32>()))
+    }
+
+    /// Smoothed RTT of a server, or the assumption for one never queried.
+    fn rtt_estimate(&self, ip: &IpAddr) -> Duration {
+        self.upstream
+            .srtt(SocketAddr::new(*ip, self.cfg.port))
+            .unwrap_or_else(|| self.unknown_rtt(ip))
+    }
+
+    /// Not known to time out: worth a retry that's only a bonus.
+    fn looks_alive(&self, ip: &IpAddr) -> bool {
+        self.rtt_estimate(ip) < self.cfg.upstream.udp_timeout
     }
 
     /// Send one step's query to the zone's servers, except `exclude`, until
     /// one gives a usable (non-lame) response; returns it and the server.
     /// Resolves glueless NS names lazily, a bounded number of them.
+    ///
+    /// `in_hand`: the caller already has an answer (a bogus one) and this is
+    /// only a bonus, so it stays cheap: one attempt per server, only servers
+    /// that look alive, and no NS lookups.
     async fn query_zone(
         &self,
         deleg: &mut Delegation,
         qn: &Name,
         qt: RType,
         exclude: &[IpAddr],
+        in_hand: bool,
         ctx: &mut Ctx,
     ) -> Result<(Classified, IpAddr), Fail> {
         let limits = &self.cfg.limits;
         let mut tried: Vec<IpAddr> = exclude.to_vec();
         let mut looked_up: Vec<Name> = Vec::new();
+        // Looked-up addresses that failed validation, if allowed at all.
+        let mut bogus_addrs: Vec<(Name, IpAddr)> = Vec::new();
         let question = Question {
             name: qn.clone(),
             qtype: qt,
@@ -547,7 +565,8 @@ impl<N: Network> Recursor<N> {
         };
         loop {
             if let Some(ip) = self.pick_server(deleg, &tried) {
-                if tried.len() >= limits.max_servers_per_zone {
+                // The best server left looks dead, so do all the others.
+                if tried.len() >= limits.max_servers_per_zone || in_hand && !self.looks_alive(&ip) {
                     return Err(Fail::NoServers);
                 }
                 tried.push(ip);
@@ -559,9 +578,11 @@ impl<N: Network> Recursor<N> {
                 // With another server to ask (or an NS name still to look
                 // up), one timeout is enough: moving on beats waiting on a
                 // dead server twice.
-                let more = tried.len() < limits.max_servers_per_zone
-                    && (self.pick_server(deleg, &tried).is_some()
-                        || next_ns_lookup(deleg, &looked_up, limits).is_some());
+                let more = in_hand
+                    || tried.len() < limits.max_servers_per_zone
+                        && (self.pick_server(deleg, &tried).is_some()
+                            || next_ns_lookup(deleg, &looked_up, limits).is_some()
+                            || !bogus_addrs.is_empty());
                 let opts = QueryOptions {
                     dnssec_ok: true,
                     single_attempt: more,
@@ -604,8 +625,16 @@ impl<N: Network> Recursor<N> {
             }
 
             // No usable address left: resolve one more NS name.
-            let Some(ns) = next_ns_lookup(deleg, &looked_up, limits) else {
+            if in_hand {
                 return Err(Fail::NoServers);
+            }
+            let Some(ns) = next_ns_lookup(deleg, &looked_up, limits) else {
+                if bogus_addrs.is_empty() {
+                    return Err(Fail::NoServers);
+                }
+                tracing::debug!(zone = %deleg.zone, "only nameserver addresses that failed validation are left, using them");
+                deleg.addrs.append(&mut bogus_addrs);
+                continue;
             };
             looked_up.push(ns.clone());
             if ctx.depth >= limits.max_subresolution_depth {
@@ -617,13 +646,23 @@ impl<N: Network> Recursor<N> {
             ctx.depth -= 1;
             match res {
                 Ok(step) => {
+                    let bogus = step.validation == Validation::Bogus;
+                    if bogus && !self.cfg.bogus_nameserver_fallback {
+                        tracing::debug!(%ns, "nameserver address failed validation, not using it");
+                        continue;
+                    }
+                    let found = if bogus {
+                        &mut bogus_addrs
+                    } else {
+                        &mut deleg.addrs
+                    };
                     for r in step.answers {
                         let ip = match r.rdata {
                             RData::A(a) => IpAddr::V4(a),
                             RData::Aaaa(a) => IpAddr::V6(a),
                             _ => continue,
                         };
-                        deleg.addrs.push((ns.clone(), ip));
+                        found.push((ns.clone(), ip));
                     }
                 }
                 Err(Fail::Budget) => return Err(Fail::Budget),
@@ -649,6 +688,8 @@ impl<N: Network> Recursor<N> {
         // one did (retries see the bogus keys cached without the reason).
         let mut bogus_from: Vec<IpAddr> = Vec::new();
         let mut first_ede = None;
+        // The last bogus answer: it stands if asking elsewhere fails.
+        let mut bogus: Option<Step> = None;
         loop {
             let minimised =
                 minimise && reveal < name.label_count() && steps < limits.max_minimise_steps;
@@ -658,7 +699,17 @@ impl<N: Network> Recursor<N> {
                 (name.clone(), qtype)
             };
             let exclude = if minimised { &[][..] } else { &bogus_from[..] };
-            let (classified, server) = self.query_zone(&mut deleg, &qn, qt, exclude, ctx).await?;
+            let in_hand = bogus.is_some();
+            let (classified, server) = match self
+                .query_zone(&mut deleg, &qn, qt, exclude, in_hand, ctx)
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => match bogus.take() {
+                    Some(step) => return Ok(self.finish_step(name, qtype, step)),
+                    None => return Err(e),
+                },
+            };
             match classified {
                 Classified::Referral(r) => {
                     referrals += 1;
@@ -702,24 +753,31 @@ impl<N: Network> Recursor<N> {
                         // (sba.gov): ask another before calling it bogus.
                         // Queries and crypto still come out of the budgets.
                         bogus_from.push(server);
-                        if self.pick_server(&deleg, &bogus_from).is_some() {
+                        let next = self.pick_server(&deleg, &bogus_from);
+                        if next.is_some_and(|ip| self.looks_alive(&ip)) {
                             tracing::debug!(%server, %name, ?qtype, "bogus answer, asking another server");
+                            bogus = Some(step);
                             continue;
                         }
                     }
-                    self.cache.insert(
-                        name,
-                        qtype,
-                        Class::IN,
-                        step.rcode,
-                        [&step.answers, &step.authorities, &[]],
-                        step.validation,
-                    );
-                    return Ok(step);
+                    return Ok(self.finish_step(name, qtype, step));
                 }
                 Classified::Lame => unreachable!("query_zone never returns Lame"),
             }
         }
+    }
+
+    /// Cache a validated final step and hand it back.
+    fn finish_step(&self, name: &Name, qtype: RType, step: Step) -> Step {
+        self.cache.insert(
+            name,
+            qtype,
+            Class::IN,
+            step.rcode,
+            [&step.answers, &step.authorities, &[]],
+            step.validation,
+        );
+        step
     }
 
     /// Resolve a single name: from the cache, or iteratively (validated).

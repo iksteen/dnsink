@@ -157,6 +157,7 @@ pub struct RawDnssec {
     pub max_validations: Option<usize>,
     pub max_nsec3_hashes: Option<usize>,
     pub max_nsec3_iterations: Option<u16>,
+    pub bogus_nameserver_fallback: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -870,6 +871,9 @@ fn recursor_config(raw: &RawConfig) -> Result<RecursorConfig, ConfigError> {
         upstream,
         trust_anchors,
         dnssec_limits,
+        bogus_nameserver_fallback: s
+            .bogus_nameserver_fallback
+            .unwrap_or(d.bogus_nameserver_fallback),
         ..d
     })
 }

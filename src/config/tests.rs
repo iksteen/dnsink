@@ -56,6 +56,7 @@ fn defaults_match_the_design() {
     assert_eq!(c.recursor.limits, Limits::default());
     assert_eq!(c.recursor.dnssec_limits, DnssecLimits::default());
     assert_eq!(c.recursor.dnssec_limits.max_nsec3_iterations, 50);
+    assert!(!c.recursor.bogus_nameserver_fallback, "strict by default");
     assert_eq!(c.recursor.trust_anchors, root_trust_anchors());
     assert_eq!(c.recursor.cache.max_bytes, 32 << 20);
     assert!(c.stores.is_none(), "memory-only by default");
@@ -101,6 +102,7 @@ udp_timeout = "800ms"
 
 [dnssec]
 max_validations = 32
+bogus_nameserver_fallback = true
 
 [cache]
 memory = "16MiB"
@@ -156,6 +158,7 @@ fn full_config() {
     assert_eq!(c.recursor.limits.max_upstream_queries, 120);
     assert_eq!(c.recursor.upstream.udp_timeout, Duration::from_millis(800));
     assert_eq!(c.recursor.dnssec_limits.max_validations, 32);
+    assert!(c.recursor.bogus_nameserver_fallback);
     assert_eq!(c.recursor.cache.max_bytes, 16 << 20);
     assert_eq!(c.recursor.cache.max_ttl, 21_600);
     let (answers, infra) = c.stores.unwrap();

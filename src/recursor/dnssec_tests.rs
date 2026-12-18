@@ -539,6 +539,94 @@ async fn hostile_bogus_retries_are_bounded() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn bogus_answer_stands_when_the_other_servers_fail() {
+    // The retry elsewhere times out: the client still learns why.
+    let w = world();
+    let mut com = w.com.clone();
+    com.records.extend(crate::sim::parse_records(
+        "example.com 172800 NS ns2.example.com
+         ns2.example.com 172800 A 10.0.2.9",
+    ));
+    w.net.serve_zones(sa(COM), vec![com]);
+    w.net.add_server(sa("10.0.2.9"), |_, _| Behavior::Silent);
+    let stale = SignOptions {
+        inception: 1_500_000_000,
+        expiration: 1_600_000_000,
+        ..SignOptions::default()
+    };
+    let z = example_com(&w.example_com_keys, &stale);
+    w.net.serve_zones(sa(EXAMPLE_COM), vec![z]);
+    let r = recursor(&w);
+    assert_bogus(&ask(&r, "www.example.com", RType::A).await, 7, "expired");
+}
+
+/// Like fitgirl-repacks.site: insecure.com's only nameserver is
+/// ns.example.com, glueless, and example.com's signatures have expired.
+/// example.com also has a second server, which is silent.
+fn bogus_nameserver_world() -> World {
+    let w = world();
+    let mut com = w.com.clone();
+    com.records.retain(|r| {
+        !(r.name == n("insecure.com") || r.name == n("ns1.insecure.com"))
+            || r.rtype() == RType::NSEC3
+    });
+    com.records.extend(crate::sim::parse_records(
+        "insecure.com 172800 NS ns.example.com
+         example.com 172800 NS ns2.example.com
+         ns2.example.com 172800 A 10.0.2.9",
+    ));
+    w.net.serve_zones(sa(COM), vec![com]);
+    w.net.add_server(sa("10.0.2.9"), |_, _| Behavior::Silent);
+    let stale = SignOptions {
+        inception: 1_500_000_000,
+        expiration: 1_600_000_000,
+        ..SignOptions::default()
+    };
+    let mut z = Zone::new(
+        "example.com",
+        &format!(
+            "{}\n ns.example.com 300 A {INSECURE_COM}",
+            example_com_text()
+        ),
+    );
+    z.sign(&w.example_com_keys, &stale);
+    w.net.serve_zones(sa(EXAMPLE_COM), vec![z]);
+    w
+}
+
+#[tokio::test(start_paused = true)]
+async fn bogus_nameserver_addresses_are_refused_by_default() {
+    let w = bogus_nameserver_world();
+    let r = recursor(&w);
+    let res = ask(&r, "www.insecure.com", RType::A).await;
+    assert_eq!(res.rcode, Rcode::SERVFAIL);
+    assert_eq!(w.net.queries_to(sa(INSECURE_COM)), 0, "never asked");
+}
+
+#[tokio::test(start_paused = true)]
+async fn bogus_nameserver_addresses_are_a_last_resort_when_allowed() {
+    let w = bogus_nameserver_world();
+    let mut cfg = recursor(&w).cfg.clone();
+    cfg.bogus_nameserver_fallback = true;
+    let r = Recursor::new(cfg, w.net.clone(), MockClock::new(1_700_000_000));
+    let started = tokio::time::Instant::now();
+    let res = ask(&r, "www.insecure.com", RType::A).await;
+    assert_eq!(addrs(&res), [ip("203.0.113.5")]);
+    // The silent server costs one short timeout, the first time: retries
+    // made with a bogus answer in hand skip servers that look dead.
+    assert!(
+        started.elapsed() <= Duration::from_millis(900),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(w.net.queries_to(sa("10.0.2.9")), 1);
+    assert!(!res.authenticated, "insecure.com is unsigned");
+    // The address itself is still bogus, and served as such (from the
+    // cache, which keeps the state but not the reason).
+    assert_bogus(&ask(&r, "ns.example.com", RType::A).await, 6, "bogus");
+}
+
+#[tokio::test(start_paused = true)]
 async fn hostile_forged_nxdomain_without_proof() {
     let w = world();
     tamper_example_com(&w, |r| {
