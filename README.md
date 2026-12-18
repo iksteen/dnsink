@@ -4,7 +4,8 @@ dnsink is a caching, recursive DNS resolver for your own network. It looks names
 
 - **Full recursion** with QNAME minimisation: each server is told only the part of the name it needs.
 - **DNSSEC validation**, on by default. Forged or broken answers become SERVFAIL, with the reason attached.
-- **Local names and blocking** with whole-label wildcards at any position.
+- **Local names** with whole-label wildcards at any position.
+- **Ad and tracker blocking** with the same public blocklists Pi-hole uses.
 - **Encrypted DNS** for clients: DNS over TLS, HTTPS (HTTP/1.1, 2 and 3) and QUIC, with post-quantum key exchange.
 - **A compact cache** in memory, and optionally on disk so it survives restarts.
 - **Safe defaults**: it answers only private networks, limits response rates, and caps the work a hostile nameserver can cause.
@@ -58,9 +59,29 @@ dir = "/var/cache/dnsink"          # on macOS, see the install steps
 
 If several patterns match, the most specific one wins. An overridden name never falls through to the internet: record types you didn't define get an empty answer. Override answers have a TTL of 5 seconds, so clients notice changes quickly.
 
-Check a file with `dnsink -c FILE --check`. dnsink reloads its config when the file changes. Access rules, overrides, rate limits and cookies apply at once; everything else needs a restart. If the new file has errors, dnsink logs them and keeps the running config.
+Check a file with `dnsink -c FILE --check`. dnsink reloads its config when the file changes. Access rules, overrides, blocking, rate limits and cookies apply at once; everything else needs a restart. If the new file has errors, dnsink logs them and keeps the running config.
 
 **Who may use it:** by default only loopback, private (RFC 1918, IPv6 ULA) and link-local addresses. Add other networks under `[access] allow`. Don't open dnsink to the whole internet.
+
+## Blocking ads and trackers
+
+Subscribe to one or more blocklists:
+
+```toml
+[blocking]
+lists = ["https://big.oisd.nl/"]
+allow = ["??.needed.example"]      # never block this name or anything below it
+```
+
+dnsink downloads the lists at once and checks for new versions daily. Hosts files, plain domain lists and Adblock-style lists (`||ads.example^`) all work, so most lists made for Pi-hole or AdGuard Home will do. A list can also be a local file, given as an absolute path, which is reread when you change it.
+
+- **What devices see:** the address `0.0.0.0` (or `::`), so the connection fails at once. Set `answer = "nxdomain"` to say the name doesn't exist instead.
+- **Hosts files and plain domain lists block exactly the names in them.** Adblock-style and `*.` entries also cover everything below the name.
+- **Your own settings win.** Overrides and `allow` patterns are never blocked. If a site breaks, `dig` its names and look for `EDE: 15 (Blocked)`, then add the culprit to `allow`.
+- **Trackers hiding behind an alias** (a CNAME from the site's own domain to the tracker's) are blocked too.
+- **Keep the lists across restarts** by setting `dir` under `[cache]`. Without it, dnsink downloads them again at every start and blocks nothing until that's done. If an update fails, the previous version stays in use.
+
+Lists are cheap: 550,000 names take about 8 MB of memory. There's no dashboard, query log or per-device setting; if you want those, Pi-hole is the better choice. DNS blocking also can't remove ads served from the same name as the content, such as YouTube's.
 
 ## Install on Linux (systemd)
 
@@ -355,7 +376,10 @@ Good to know:
             │ server            │  access list, rate limits, DNS cookies
             └─────────┬─────────┘
             ┌─────────▼─────────┐
-            │ overrides         │  local names and blocks: answered here
+            │ overrides         │  local names: answered here
+            └─────────┬─────────┘
+            ┌─────────▼─────────┐
+            │ blocking          │  names on a blocklist: answered here
             └─────────┬─────────┘
             ┌─────────▼─────────┐     ┌──────────────────────┐
             │ recursor          │◄───►│ cache (memory)       │
@@ -369,6 +393,7 @@ Good to know:
 ```
 
 - **Server** (`src/server`): every transport feeds the same pipeline, so the same access rules and overrides apply to all of them.
+- **Blocking** (`src/blocking`): downloads the blocklists and keeps them as 8-byte hashes. It sits in front of the cache, so list changes apply at once.
 - **Recursor** (`src/recursor`): walks from the root down to the servers responsible for a name. Each client query has a fixed work budget, so a hostile nameserver can't send it in circles.
 - **DNSSEC** (`src/dnssec`): checks the chain of signatures from the built-in root keys, before anything is cached.
 - **Upstream** (`src/upstream`): sends the actual queries. Random ports, IDs and letter case, plus DNS cookies, make answers hard to forge.

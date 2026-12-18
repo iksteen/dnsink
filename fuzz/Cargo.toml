@@ -53,3 +53,10 @@ path = "fuzz_targets/doh.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "blocklist"
+path = "fuzz_targets/blocklist.rs"
+test = false
+doc = false
+bench = false

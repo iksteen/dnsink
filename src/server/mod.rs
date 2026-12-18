@@ -2,7 +2,8 @@
 //!
 //! Pipeline, for every transport:
 //! parse → cookies → rate limit (UDP only) → ACL → sanity checks →
-//! overrides → resolver → response shaping (size limit, truncation).
+//! overrides → blocklists → resolver → response shaping (size limit,
+//! truncation).
 
 pub mod acl;
 pub mod bind;
@@ -26,6 +27,7 @@ use arc_swap::ArcSwap;
 use cookies::{CookieCheck, CookieStatus, ServerCookies};
 use rrl::{RateLimitConfig, RateLimiter, Verdict};
 
+use crate::blocking::{self, Blocklists};
 use crate::clock::SharedClock;
 use crate::overrides::OverrideSet;
 use crate::sync::MutexExt;
@@ -153,6 +155,7 @@ const ANY_HINFO_TTL: u32 = 3600;
 pub struct Policy {
     pub acl: AccessList,
     pub overrides: Arc<OverrideSet>,
+    pub blocking: Arc<blocking::Rules>,
 }
 
 /// Handles one query from any transport.
@@ -163,6 +166,7 @@ pub struct Handler<R> {
     rrl_config: std::sync::Mutex<RateLimitConfig>,
     clock: SharedClock,
     resolver: R,
+    blocklists: Arc<Blocklists>,
     max_udp_payload: u16,
 }
 
@@ -185,14 +189,25 @@ impl<R: Resolver> Handler<R> {
         clock: SharedClock,
     ) -> Handler<R> {
         Handler {
-            policy: ArcSwap::from_pointee(Policy { acl, overrides }),
+            policy: ArcSwap::from_pointee(Policy {
+                acl,
+                overrides,
+                blocking: Arc::default(),
+            }),
             cookies: ServerCookies::random(clock.clone()),
             rrl: ArcSwap::from_pointee(RateLimiter::new(cfg.rate_limit.clone(), clock.clone())),
             rrl_config: std::sync::Mutex::new(cfg.rate_limit),
             clock,
             resolver,
+            blocklists: Arc::default(),
             max_udp_payload: cfg.max_udp_payload.max(512),
         }
+    }
+
+    /// Block the names on `lists`, which may change while running.
+    pub fn with_blocklists(mut self, lists: Arc<Blocklists>) -> Handler<R> {
+        self.blocklists = lists;
+        self
     }
 
     pub fn cookies(&self) -> &ServerCookies {
@@ -205,12 +220,12 @@ impl<R: Resolver> Handler<R> {
         self.policy.load().acl.allows(client)
     }
 
-    /// The current ACL and overrides.
+    /// The current ACL, overrides and blocking rules.
     pub fn policy(&self) -> Arc<Policy> {
         self.policy.load_full()
     }
 
-    /// Swap in a new ACL and override set. Queries already being handled
+    /// Swap in a new policy. Queries already being handled
     /// finish with the snapshot they started with.
     pub fn set_policy(&self, policy: Policy) {
         self.policy.store(Arc::new(policy));
@@ -317,7 +332,7 @@ impl<R: Resolver> Handler<R> {
             dnssec_ok: req.edns.as_ref().is_some_and(|e| e.dnssec_ok),
             checking_disabled: req.header.cd,
         };
-        let res = self.answer(&policy.overrides, q, opts).await;
+        let res = self.answer(&policy, q, opts).await;
         Some(reply.build(&res))
     }
 
@@ -351,13 +366,52 @@ impl<R: Resolver> Handler<R> {
         Some(MessageBuilder::new(header, 512, None).finish())
     }
 
-    /// Overrides first (following CNAME overrides), then the resolver.
-    async fn answer(
+    /// Overrides first, then the blocklists, then the resolver.
+    async fn answer(&self, policy: &Policy, q: &Question, opts: ResolveOptions) -> Resolution {
+        match self.overridden(&policy.overrides, q, opts).await {
+            Some(res) => res,
+            None => self.unless_blocked(policy, q, opts).await,
+        }
+    }
+
+    /// The addresses of `host` for dnsink's own use: overrides count,
+    /// blocking doesn't.
+    pub async fn addresses(&self, host: &Name) -> Vec<IpAddr> {
+        let policy = self.policy.load_full();
+        let lookup = async |qtype| {
+            let q = Question {
+                name: host.clone(),
+                qtype,
+                qclass: Class::IN,
+            };
+            let opts = ResolveOptions::default();
+            let res = match self.overridden(&policy.overrides, &q, opts).await {
+                Some(res) => res,
+                None => self.resolver.resolve(&q, opts).await,
+            };
+            res.answers
+        };
+        let (a, aaaa) = tokio::join!(lookup(RType::A), lookup(RType::AAAA));
+        a.into_iter()
+            .chain(aaaa)
+            .filter_map(|r| match r.rdata {
+                RData::A(ip) => Some(IpAddr::V4(ip)),
+                RData::Aaaa(ip) => Some(IpAddr::V6(ip)),
+                _ => None,
+            })
+            .filter(|ip| !ip.is_unspecified())
+            .collect()
+    }
+
+    /// The answer from the overrides, if one matches. CNAME overrides are
+    /// followed; what they point at is the user's choice, so it's never
+    /// blocked.
+    async fn overridden(
         &self,
         overrides: &OverrideSet,
         q: &Question,
         opts: ResolveOptions,
-    ) -> Resolution {
+    ) -> Option<Resolution> {
         let mut answers = Vec::new();
         let mut name = q.name.clone();
         for _ in 0..=MAX_OVERRIDE_CNAMES {
@@ -367,17 +421,15 @@ impl<R: Resolver> Handler<R> {
                 qclass: q.qclass,
             };
             let Some(ov) = overrides.answer(&current) else {
-                if answers.is_empty() && q.qtype == RType::ANY {
-                    return any_hinfo(&q.name);
+                if answers.is_empty() {
+                    return None;
                 }
                 let mut res = self.resolver.resolve(&current, opts).await;
-                if !answers.is_empty() {
-                    // Override data is never DNSSEC-validated.
-                    res.authenticated = false;
-                    answers.append(&mut res.answers);
-                    res.answers = answers;
-                }
-                return res;
+                // Override data is never DNSSEC-validated.
+                res.authenticated = false;
+                answers.append(&mut res.answers);
+                res.answers = answers;
+                return Some(res);
             };
             answers.extend(ov.answers);
             match ov.cname_target {
@@ -385,12 +437,51 @@ impl<R: Resolver> Handler<R> {
                 None => {
                     let mut res = Resolution::rcode(ov.rcode);
                     res.answers = answers;
-                    return res;
+                    return Some(res);
                 }
             }
         }
         let mut res = Resolution::rcode(Rcode::SERVFAIL);
         res.answers = answers;
+        Some(res)
+    }
+
+    /// Resolve `q`, unless it is on a blocklist or turns out to be an alias
+    /// for a name that is: trackers hide behind CNAMEs in the domain of the
+    /// site that uses them.
+    async fn unless_blocked(
+        &self,
+        policy: &Policy,
+        q: &Question,
+        opts: ResolveOptions,
+    ) -> Resolution {
+        let rules = &policy.blocking;
+        let check = |name: &Name| match self.blocklists.check(name) {
+            blocking::Match::Blocked if rules.allows(name) => blocking::Match::Allowed,
+            m => m,
+        };
+        let blocked = |name: &Name| {
+            tracing::debug!("blocked {} ({name} is on a blocklist)", q.name);
+            rules.blocked(q, policy.overrides.default_ttl())
+        };
+        let verdict = check(&q.name);
+        if verdict == blocking::Match::Blocked {
+            return blocked(&q.name);
+        }
+        if q.qtype == RType::ANY {
+            return any_hinfo(&q.name);
+        }
+        let res = self.resolver.resolve(q, opts).await;
+        if verdict == blocking::Match::Allowed || rules.allows(&q.name) {
+            return res;
+        }
+        for rec in &res.answers {
+            if let RData::Cname(target) = &rec.rdata
+                && check(target) == blocking::Match::Blocked
+            {
+                return blocked(target);
+            }
+        }
         res
     }
 }
@@ -499,6 +590,7 @@ impl Reply<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blocking::BlockAnswer;
     use crate::clock::MockClock;
     use crate::overrides::{Action, Override};
     use crate::wire::Rcode;
@@ -614,6 +706,152 @@ mod tests {
         assert_eq!(r.answers[0].rdata, RData::A(Ipv4Addr::new(192, 168, 1, 2)));
         assert_eq!(r.answers[0].ttl, 5);
         assert!(fixed.seen.locked().is_empty());
+    }
+
+    /// A resolver whose answer for `shop.example` is an alias for a
+    /// tracker, as in CNAME cloaking.
+    struct Cloaked;
+
+    impl Resolver for Cloaked {
+        async fn resolve(&self, q: &Question, _: ResolveOptions) -> Resolution {
+            let mut res = Resolution::rcode(Rcode::NOERROR);
+            let rec = |name: &Name, rdata| Record {
+                name: name.clone(),
+                class: Class::IN,
+                ttl: 300,
+                rdata,
+            };
+            let mut owner = q.name.clone();
+            if q.name.is_subdomain_of(&n("shop.example")) {
+                for target in ["edge.example", "x.tracker.example"] {
+                    res.answers.push(rec(&owner, RData::Cname(n(target))));
+                    owner = n(target);
+                }
+            }
+            res.answers
+                .push(rec(&owner, RData::A(Ipv4Addr::new(203, 0, 113, 1))));
+            res.authenticated = true;
+            res
+        }
+    }
+
+    fn blocking_handler(list: &str, allow: &[&str], answer: BlockAnswer) -> Handler<Cloaked> {
+        let lists = Arc::new(Blocklists::default());
+        let mut p = lists.parser();
+        p.feed(list.as_bytes()).unwrap();
+        lists.set(blocking::Source::File("/list".into()), p.finish().unwrap());
+        let h = Handler::new(
+            ServerConfig::default(),
+            AccessList::default(),
+            overrides(),
+            Cloaked,
+            MockClock::new(1_700_000_000),
+        )
+        .with_blocklists(lists);
+        h.set_policy(Policy {
+            acl: AccessList::default(),
+            overrides: overrides(),
+            blocking: Arc::new(blocking::Rules::new(
+                allow.iter().map(|p| p.parse().unwrap()).collect(),
+                answer,
+            )),
+        });
+        h
+    }
+
+    async fn ask_blocking(h: &Handler<Cloaked>, name: &str, qtype: RType) -> Message {
+        let edns = Some(Edns::default());
+        let r = h
+            .handle(&query(name, qtype, edns), ip(LAN), Transport::Udp)
+            .await;
+        Message::parse(&r.unwrap()).unwrap()
+    }
+
+    fn ede(m: &Message) -> Option<u16> {
+        let o = m.edns.as_ref()?.option(ExtendedError::OPTION)?;
+        Some(u16::from_be_bytes([o[0], o[1]]))
+    }
+
+    #[tokio::test]
+    async fn blocked_names_get_the_null_address() {
+        let h = blocking_handler("||ads.example^\n", &[], BlockAnswer::Null);
+        let r = ask_blocking(&h, "X.ads.example", RType::A).await;
+        assert_eq!(r.rcode(), Rcode::NOERROR);
+        assert_eq!(r.answers.len(), 1);
+        assert_eq!(r.answers[0].rdata, RData::A(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(r.answers[0].ttl, 5);
+        assert!(!r.header.ad);
+        assert_eq!(ede(&r), Some(15));
+        let r = ask_blocking(&h, "ads.example", RType::AAAA).await;
+        assert_eq!(
+            r.answers[0].rdata,
+            RData::Aaaa(std::net::Ipv6Addr::UNSPECIFIED)
+        );
+        // Every other type is empty, including HTTPS (65), which could
+        // carry address hints.
+        for t in [RType(65), RType::TXT, RType::MX] {
+            let r = ask_blocking(&h, "ads.example", t).await;
+            assert_eq!((r.rcode(), r.answers.len()), (Rcode::NOERROR, 0));
+        }
+        let r = ask_blocking(&h, "ads.example", RType::ANY).await;
+        assert_eq!(r.answers[0].rdata, RData::A(Ipv4Addr::UNSPECIFIED));
+        // Others resolve as before.
+        let r = ask_blocking(&h, "fine.example", RType::A).await;
+        assert_eq!(r.answers[0].ttl, 300);
+        assert_eq!(ede(&r), None);
+    }
+
+    #[tokio::test]
+    async fn blocked_names_can_get_nxdomain() {
+        let h = blocking_handler("ads.example\n", &[], BlockAnswer::Nxdomain);
+        for t in [RType::A, RType::AAAA, RType::TXT, RType::ANY] {
+            let r = ask_blocking(&h, "ads.example", t).await;
+            assert_eq!((r.rcode(), r.answers.len()), (Rcode::NXDOMAIN, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_users_own_settings_beat_the_lists() {
+        // nas.lan and ext.lan (an alias for example.com) are overrides.
+        let h = blocking_handler(
+            "nas.lan\next.lan\nexample.com\n||ads.example^\n",
+            &["??.good.ads.example"],
+            BlockAnswer::Null,
+        );
+        let r = ask_blocking(&h, "nas.lan", RType::A).await;
+        assert_eq!(r.answers[0].rdata, RData::A(Ipv4Addr::new(192, 168, 1, 2)));
+        let r = ask_blocking(&h, "ext.lan", RType::A).await;
+        assert_eq!(r.answers.len(), 2, "an override's target isn't blocked");
+        for name in ["good.ads.example", "x.good.ads.example"] {
+            assert_eq!(ede(&ask_blocking(&h, name, RType::A).await), None);
+        }
+        let r = ask_blocking(&h, "bad.ads.example", RType::A).await;
+        assert_eq!(ede(&r), Some(15));
+        let r = ask_blocking(&h, "example.com", RType::A).await;
+        assert_eq!(ede(&r), Some(15));
+    }
+
+    #[tokio::test]
+    async fn aliases_for_blocked_names_are_blocked() {
+        let list = "||tracker.example^\n";
+        let h = blocking_handler(list, &[], BlockAnswer::Null);
+        let r = ask_blocking(&h, "shop.example", RType::A).await;
+        assert_eq!(ede(&r), Some(15));
+        assert_eq!(r.answers.len(), 1, "no trace of the real chain");
+        assert_eq!(r.answers[0].rdata, RData::A(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(r.answers[0].name, n("shop.example"));
+        // Allowed by the user, by the name asked or by the target, or by
+        // an exception in a list.
+        let exception = format!("{list}@@||shop.example^\n");
+        for (list, allow) in [
+            (list, vec!["shop.example"]),
+            (list, vec!["*.tracker.example"]),
+            (exception.as_str(), vec![]),
+        ] {
+            let h = blocking_handler(list, &allow, BlockAnswer::Null);
+            let r = ask_blocking(&h, "shop.example", RType::A).await;
+            assert_eq!((ede(&r), r.answers.len()), (None, 3), "{allow:?}");
+        }
     }
 
     #[tokio::test]

@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dnsink::blocking::{Blocklists, fetch, update::Updater};
 use dnsink::clock::SystemClock;
 use dnsink::config::reload::Live;
 use dnsink::config::{self, Config};
@@ -196,13 +197,27 @@ async fn run(path: Option<PathBuf>, text: String, cfg: Config) -> Result<(), Str
         )),
     };
 
-    let handler = Arc::new(Handler::new(
-        cfg.server.clone(),
-        cfg.acl.clone(),
-        cfg.overrides.clone(),
-        recursor.clone(),
+    let blocklists = Arc::new(Blocklists::default());
+    let handler = Arc::new(
+        Handler::new(
+            cfg.server.clone(),
+            cfg.acl.clone(),
+            cfg.overrides.clone(),
+            recursor.clone(),
+            clock.clone(),
+        )
+        .with_blocklists(blocklists.clone()),
+    );
+    // Saved lists go into use before the first query is answered.
+    let updater = Updater::new(
+        blocklists,
+        handler.clone(),
+        fetch::public_roots(),
+        cfg.lists_dir(),
         clock,
-    ));
+    );
+    let loaded = updater.load(&cfg.blocking.lists.sources).await;
+    let (list_settings, list_changes) = tokio::sync::watch::channel(cfg.blocking.lists.clone());
 
     let mut tasks = JoinSet::new();
     let mut bound = Vec::new();
@@ -305,8 +320,13 @@ async fn run(path: Option<PathBuf>, text: String, cfg: Config) -> Result<(), Str
         return Err("no listening addresses could be bound".into());
     }
 
-    let live = Arc::new(Live::new(path, text, cfg, handler).with_certs(certs));
+    let live = Arc::new(
+        Live::new(path, text, cfg, handler)
+            .with_certs(certs)
+            .with_blocklists(list_settings),
+    );
     tasks.spawn(live.run(CONFIG_POLL));
+    tasks.spawn(updater.run(loaded, list_changes));
     tasks.spawn(async move {
         recursor.prime().await;
     });

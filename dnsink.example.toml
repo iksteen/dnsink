@@ -6,8 +6,8 @@
 # Sizes: "512KiB", "32MiB", "1GiB" or a number of bytes.
 #
 # dnsink reloads this file when it changes and on SIGHUP. [access],
-# [overrides], [server.rate_limit] and [server.cookies] take effect at
-# once; the rest needs a restart. A file with errors is logged and
+# [overrides], [blocking], [server.rate_limit] and [server.cookies] take
+# effect at once; the rest needs a restart. A file with errors is logged and
 # ignored, and the running config stays.
 
 [server]
@@ -73,6 +73,21 @@
 # "*.dev.home.lan" = "192.168.1.40"
 # "**.ads.example" = "nxdomain"
 # "tv.home.lan" = { records = ["192.168.1.30"], ttl = "1m" }
+
+[blocking]
+# Blocklists to subscribe to: https:// URLs, or absolute paths of local
+# files (reread when they change). Hosts files, plain domain lists and
+# Adblock-style lists (||ads.example^) all work. There are none by default.
+# lists = ["https://big.oisd.nl/", "/etc/dnsink/my-blocklist.txt"]
+# Names that are never blocked, as patterns like those in
+# [overrides.names]. Overrides are never blocked either.
+# allow = ["??.needed.example"]
+# What a blocked name gets: "null" (the address 0.0.0.0 or ::, where
+# connecting fails at once) or "nxdomain" (the name doesn't exist).
+# answer = "null"
+# How often to check for a new version. If a download fails, the last good
+# one stays in use. Set `dir` in [cache] to also keep it across restarts.
+# refresh = "1d"
 
 [recursor]
 # qname_minimisation = true

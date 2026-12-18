@@ -1,17 +1,21 @@
 //! Applying a config to a running server, and reloading it on SIGHUP or
 //! when the file changes.
 //!
-//! The access list and overrides are swapped as one snapshot (queries in
+//! The access list, overrides and blocking rules are swapped as one snapshot (queries in
 //! flight keep the one they started with), the rate limiter is replaced
 //! when its settings change, and a changed cookie secret is rotated in
 //! with the old one still accepted. A config that fails to load or
-//! validate is logged and the running one stays.
+//! validate is logged and the running one stays. Which blocklists to use
+//! is passed on to the task that keeps them current.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use tokio::sync::watch;
+
 use super::{Config, ConfigError};
+use crate::blocking::update;
 use crate::server::tls::{CertStore, load_certified_key};
 use crate::server::{Handler, Policy, Resolver};
 use crate::sync::MutexExt;
@@ -30,6 +34,7 @@ pub fn apply<R: Resolver>(handler: &Handler<R>, old: Option<&Config>, new: &Conf
     handler.set_policy(Policy {
         acl: new.acl.clone(),
         overrides: new.overrides.clone(),
+        blocking: new.blocking.rules.clone(),
     });
     handler.set_rate_limit(new.server.rate_limit.clone());
     match (old.and_then(|o| o.cookie_secret), new.cookie_secret) {
@@ -48,6 +53,8 @@ pub struct Live<R> {
     handler: Arc<Handler<R>>,
     /// The certificate the encrypted transports serve, if running.
     certs: Option<Arc<CertStore>>,
+    /// Tells the blocklist updater what to keep current.
+    blocklists: Option<watch::Sender<update::Settings>>,
     state: Mutex<State>,
 }
 
@@ -70,6 +77,7 @@ impl<R: Resolver> Live<R> {
             path,
             handler,
             certs: None,
+            blocklists: None,
             state: Mutex::new(State { config, text }),
         }
     }
@@ -77,6 +85,12 @@ impl<R: Resolver> Live<R> {
     /// Reload `certs` along with the config and when its files change.
     pub fn with_certs(mut self, certs: Option<Arc<CertStore>>) -> Live<R> {
         self.certs = certs;
+        self
+    }
+
+    /// Pass changes of the blocklist settings on to their updater.
+    pub fn with_blocklists(mut self, settings: watch::Sender<update::Settings>) -> Live<R> {
+        self.blocklists = Some(settings);
         self
     }
 
@@ -124,6 +138,13 @@ impl<R: Resolver> Live<R> {
             certs.set(loaded);
         }
         apply(&self.handler, Some(&state.config), &new);
+        if let Some(settings) = &self.blocklists {
+            settings.send_if_modified(|s| {
+                let changed = *s != new.blocking.lists;
+                *s = new.blocking.lists.clone();
+                changed
+            });
+        }
         let restart_needed = state.config.restart_needed(&new);
         // Keep the restart-only parts as they are running, so a later
         // reload still reports them.

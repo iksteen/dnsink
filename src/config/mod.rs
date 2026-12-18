@@ -5,7 +5,7 @@
 //! types this module fills in. Unknown keys are errors, so a typo never
 //! silently falls back to a default.
 //!
-//! On reload ([`reload`]) the access list, overrides, rate limits and the
+//! On reload ([`reload`]) the access list, overrides, blocking, rate limits and the
 //! cookie secret change in place; other sections need a restart.
 
 pub mod reload;
@@ -22,6 +22,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::blocking::{BlockAnswer, Rules, Source, update};
 use crate::dnssec::encoding::hex_decode;
 use crate::dnssec::{DnssecLimits, root_trust_anchors};
 use crate::overrides::{Action, Override, OverrideSet, Pattern, parse_rdata};
@@ -72,6 +73,7 @@ pub struct RawConfig {
     pub server: RawServer,
     pub access: RawAccess,
     pub overrides: RawOverrides,
+    pub blocking: RawBlocking,
     pub recursor: RawRecursor,
     pub dnssec: RawDnssec,
     pub cache: RawCache,
@@ -126,6 +128,17 @@ pub struct RawOverrides {
     pub ttl: Option<Dur>,
     /// Pattern → records, in file order (the last tie-break).
     pub names: toml::Table,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawBlocking {
+    /// `https://` URLs or absolute paths.
+    pub lists: Option<Vec<String>>,
+    /// Patterns, as in `overrides.names`.
+    pub allow: Option<Vec<String>>,
+    pub answer: Option<String>,
+    pub refresh: Option<Dur>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -191,6 +204,13 @@ pub struct RawTls {
     pub max_streams_per_connection: Option<usize>,
 }
 
+/// Blocking: which lists, and what they may not block.
+#[derive(Debug, Clone)]
+pub struct Blocking {
+    pub lists: update::Settings,
+    pub rules: Arc<Rules>,
+}
+
 /// The encrypted transports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsSettings {
@@ -224,6 +244,7 @@ pub struct Config {
     pub cookie_rotation: Duration,
     pub acl: AccessList,
     pub overrides: Arc<OverrideSet>,
+    pub blocking: Blocking,
     pub recursor: RecursorConfig,
     /// Disk stores for answers and delegations, if a cache dir is set.
     pub stores: Option<(StoreConfig, StoreConfig)>,
@@ -291,6 +312,11 @@ impl Config {
             .map(|t| (t.cert.as_path(), t.key.as_path()))
     }
 
+    /// Where downloaded blocklists are kept, if a cache dir is set.
+    pub fn lists_dir(&self) -> Option<PathBuf> {
+        self.raw.cache.dir.as_ref().map(|d| d.join("lists"))
+    }
+
     /// Take the restart-only settings from `running`: after a reload
     /// they describe what is actually in effect.
     pub(crate) fn keep_restart_only(&mut self, running: &Config) {
@@ -351,6 +377,7 @@ impl Config {
         }
         let acl = access_list(raw.access.allow.as_deref())?;
         let overrides = Arc::new(overrides(&raw.overrides)?);
+        let blocking = blocking(&raw.blocking)?;
         let recursor = recursor_config(&raw)?;
         let stores = store_configs(&raw.cache, &recursor)?;
         Ok(Config {
@@ -362,6 +389,7 @@ impl Config {
             cookie_rotation,
             acl,
             overrides,
+            blocking,
             recursor,
             stores,
             tls,
@@ -705,6 +733,49 @@ fn overrides(raw: &RawOverrides) -> Result<OverrideSet, ConfigError> {
         });
     }
     OverrideSet::new(list, default_ttl).map_err(|e| invalid("overrides.names", e.to_string()))
+}
+
+fn blocking(raw: &RawBlocking) -> Result<Blocking, ConfigError> {
+    let d = update::Settings::default();
+    let mut sources: Vec<Source> = Vec::new();
+    for s in raw.lists.iter().flatten() {
+        let source = s
+            .parse()
+            .map_err(|e| invalid("blocking.lists", format!("`{s}`: {e}")))?;
+        if sources.contains(&source) {
+            return Err(invalid("blocking.lists", format!("`{s}` is listed twice")));
+        }
+        sources.push(source);
+    }
+    let allow = raw
+        .allow
+        .iter()
+        .flatten()
+        .map(|p| {
+            p.parse::<Pattern>()
+                .map_err(|e| invalid("blocking.allow", format!("`{p}`: {e}")))
+        })
+        .collect::<Result<_, _>>()?;
+    let answer = match raw.answer.as_deref() {
+        None => BlockAnswer::default(),
+        Some("null") => BlockAnswer::Null,
+        Some("nxdomain") => BlockAnswer::Nxdomain,
+        Some(_) => {
+            return Err(invalid(
+                "blocking.answer",
+                "must be \"null\" or \"nxdomain\"",
+            ));
+        }
+    };
+    let refresh = raw.refresh.map_or(d.refresh, |r| r.0);
+    // List servers ban clients that ask too often.
+    if refresh < Duration::from_secs(3600) {
+        return Err(invalid("blocking.refresh", "must be at least 1h"));
+    }
+    Ok(Blocking {
+        lists: update::Settings { sources, refresh },
+        rules: Arc::new(Rules::new(allow, answer)),
+    })
 }
 
 /// A root trust anchor: `[. [ttl] [IN] DS] tag algorithm digest-type hex`.

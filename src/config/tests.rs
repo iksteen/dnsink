@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use super::reload::{Live, Reloaded};
 use super::*;
+use crate::blocking::BlockAnswer;
 use crate::clock::MockClock;
 use crate::overrides::DEFAULT_TTL;
 use crate::server::tls::EncryptedLimits;
@@ -580,6 +581,81 @@ async fn file_changes_are_picked_up() {
 }
 
 #[test]
+fn blocking_section() {
+    let b = Config::default().blocking;
+    assert!(b.lists.sources.is_empty());
+    assert_eq!(b.lists.refresh, Duration::from_secs(86_400));
+    assert_eq!(b.rules.answer, BlockAnswer::Null);
+    let cfg = Config::parse(
+        r#"
+[blocking]
+lists = ["https://lists.example/a.txt", "/etc/dnsink/my.txt"]
+allow = ["??.needed.example", "one.example"]
+answer = "nxdomain"
+refresh = "12h"
+[cache]
+dir = "/var/cache/dnsink"
+"#,
+    )
+    .unwrap();
+    let b = &cfg.blocking;
+    assert_eq!(b.lists.sources.len(), 2);
+    assert_eq!(b.lists.refresh, Duration::from_secs(43_200));
+    assert_eq!(b.rules.answer, BlockAnswer::Nxdomain);
+    for (name, allowed) in [
+        ("needed.example", true),
+        ("a.needed.example", true),
+        ("one.example", true),
+        ("a.one.example", false),
+    ] {
+        assert_eq!(b.rules.allows(&n(name)), allowed, "{name}");
+    }
+    assert_eq!(cfg.lists_dir(), Some("/var/cache/dnsink/lists".into()));
+
+    for (text, expected) in [
+        ("lists = [\"http://x.example/a\"]", "use https"),
+        ("lists = [\"my.txt\"]", "blocking.lists: `my.txt`"),
+        ("lists = [\"/a\", \"/a\"]", "twice"),
+        ("allow = [\"a*.example\"]", "blocking.allow: `a*.example`"),
+        ("answer = \"drop\"", "blocking.answer"),
+        ("refresh = \"5m\"", "at least 1h"),
+        ("list = [\"/a\"]", "unknown field"),
+    ] {
+        let e = err(&format!("[blocking]\n{text}"));
+        assert!(e.contains(expected), "{text}: {e}");
+    }
+}
+
+#[tokio::test]
+async fn blocking_changes_on_reload() {
+    let (live, h, _) = start("");
+    let (tx, mut rx) = tokio::sync::watch::channel(live.config().blocking.lists);
+    let Ok(live) = Arc::try_unwrap(live) else {
+        panic!("shared");
+    };
+    let live = live.with_blocklists(tx);
+    let v1 = "[blocking]\nlists = [\"/a\"]\nallow = [\"x.example\"]\n";
+    let applied = Ok(Reloaded::Applied {
+        restart_needed: vec![],
+    });
+    assert_eq!(live.apply_text(v1).map_err(|e| e.to_string()), applied);
+    assert!(rx.has_changed().unwrap());
+    assert_eq!(
+        rx.borrow_and_update().sources,
+        [crate::blocking::Source::File("/a".into())]
+    );
+    assert!(h.policy().blocking.allows(&n("x.example")));
+    // A change elsewhere doesn't bother the updater.
+    let v2 = format!("{v1}[overrides]\nttl = 9\n");
+    assert_eq!(live.apply_text(&v2).map_err(|e| e.to_string()), applied);
+    assert!(!rx.has_changed().unwrap());
+    // A bad list refuses the whole file.
+    assert!(live.apply_text("[blocking]\nlists = [\"nope\"]\n").is_err());
+    assert!(!rx.has_changed().unwrap());
+    assert!(h.policy().blocking.allows(&n("x.example")));
+}
+
+#[test]
 fn example_config_is_valid_and_its_examples_too() {
     let example = include_str!("../../dnsink.example.toml");
     Config::parse(example).unwrap();
@@ -623,6 +699,9 @@ fn example_config_is_valid_and_its_examples_too() {
     assert_eq!(all.acl, d.acl);
     assert_eq!(all.overrides.default_ttl(), 5);
     assert_eq!(all.overrides.len(), 8);
+    assert_eq!(all.blocking.lists.refresh, d.blocking.lists.refresh);
+    assert_eq!(all.blocking.lists.sources.len(), 2);
+    assert_eq!(all.blocking.rules.answer, d.blocking.rules.answer);
     let tls = all.tls.unwrap();
     assert_eq!(tls.limits, EncryptedLimits::default());
     assert_eq!(tls.doh_config.path, "/dns-query");
