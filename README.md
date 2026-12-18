@@ -279,7 +279,40 @@ Then restart resolved as above. With `DNSOverTLS=yes`, lookups fail rather than 
 
 ## Tailscale
 
-With Tailscale, your devices can use dnsink, including your local names, wherever they are.
+### Keeping `ts.net` names working
+
+On devices that run Tailscale with MagicDNS, there's nothing to set up. Tailscale answers `ts.net` names on the device itself and leaves all other names to the normal DNS server, so that server can be dnsink. You don't need to change anything in dnsink or in the Tailscale admin console.
+
+| Device | How names are split |
+|---|---|
+| Linux with systemd-resolved | resolved sends `ts.net` names to Tailscale and the rest to dnsink |
+| Linux without it | Tailscale puts itself in `/etc/resolv.conf` and passes the rest on to dnsink |
+| macOS | the system sends `ts.net` names to Tailscale and the rest to dnsink |
+
+To check, look up one of your own machines and an ordinary name:
+
+```sh
+resolvectl query nas.your-tailnet.ts.net                  # Linux with systemd-resolved
+dscacheutil -q host -a name nas.your-tailnet.ts.net       # macOS
+```
+
+Don't check with `dig` on macOS, because it skips this split and asks dnsink directly. dnsink doesn't know your tailnet, so it answers that the name doesn't exist.
+
+If `ts.net` names don't resolve, the lookup is going straight to dnsink. Common causes:
+
+- **Tailscale's DNS is turned off on that device.** Turn it on with `sudo tailscale set --accept-dns=true`.
+- **`/etc/resolv.conf` points directly at dnsink** on a machine with systemd-resolved, as in [option 2](#systemd-resolved) above. Use option 1 on machines that run Tailscale.
+
+Devices without Tailscale can't look up `ts.net` names. If one needs to reach a machine on your LAN by that name, add it to dnsink with its LAN address. Devices with Tailscale keep using the Tailscale address:
+
+```toml
+[overrides.names]
+"nas.your-tailnet.ts.net" = "192.168.1.20"
+```
+
+### Using dnsink away from home
+
+This is optional. It lets your devices use dnsink, including your local names, over Tailscale. `ts.net` names keep working here too.
 
 1. **Allow Tailscale clients.** Their IPv4 range, `100.64.0.0/10`, is also used by ISPs, so it's off by default. Tailscale's IPv6 addresses are already allowed.
 
@@ -310,8 +343,6 @@ With Tailscale, your devices can use dnsink, including your local names, whereve
 
 Good to know:
 
-- **MagicDNS** keeps working. Tailscale answers `*.ts.net` names on each device, and dnsink never sees them.
-- **On the dnsink machine itself**, use option 1 above if it runs systemd-resolved: it then sends `ts.net` names to Tailscale and the rest to dnsink. If you don't need MagicDNS there, `sudo tailscale set --accept-dns=false` keeps Tailscale away from its DNS settings.
 - **Use the Tailscale address, not the LAN address through a subnet router.** A subnet router hides devices behind its own address, so dnsink would see them as one client sharing one rate limit.
 - **On Linux clients**, names under a search domain handed out by the local network still go to that network's DNS server, even with the override on. [Tailscale's Linux DNS page](https://tailscale.com/docs/reference/linux-dns) has the fix.
 
