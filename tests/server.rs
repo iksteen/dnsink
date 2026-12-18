@@ -225,8 +225,10 @@ async fn hostile_slow_queries_from_one_client_dont_starve_the_others() {
         Stall,
         SystemClock::shared(),
     ));
-    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-    let server = sock.local_addr().unwrap();
+    // Dual-stack, so 127.0.0.1 and ::1 are two clients: only Linux assigns
+    // all of 127.0.0.0/8 to loopback.
+    let sock = Arc::new(UdpSocket::bind("[::]:0").await.unwrap());
+    let port = sock.local_addr().unwrap().port();
     let cfg = UdpConfig {
         max_inflight: 64,
         max_inflight_per_client: 16,
@@ -235,19 +237,20 @@ async fn hostile_slow_queries_from_one_client_dont_starve_the_others() {
 
     // One client floods with queries that never resolve: far more than the
     // whole in-flight budget, but within its rate limit burst.
-    let attacker = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+    let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     for i in 0..200u16 {
         let q = query(i, &format!("x{i}.stalled.example"));
-        attacker.send_to(&q, server).await.unwrap();
+        attacker.send_to(&q, ("127.0.0.1", port)).await.unwrap();
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Another client still gets answers, here from an override.
-    let client = UdpSocket::bind("127.0.0.3:0").await.unwrap();
+    let client = UdpSocket::bind("[::1]:0").await.unwrap();
     let mut buf = [0u8; 512];
     let mut answered = 0;
     for i in 0..10 {
-        client.send_to(&query(i, "nas.lan"), server).await.unwrap();
+        let q = query(i, "nas.lan");
+        client.send_to(&q, ("::1", port)).await.unwrap();
         if let Ok(Ok((n, _))) =
             timeout(Duration::from_millis(200), client.recv_from(&mut buf)).await
         {

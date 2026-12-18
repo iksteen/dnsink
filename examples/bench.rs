@@ -12,7 +12,9 @@
 //!
 //! Every client has its own UDP socket and, against a loopback server,
 //! its own source address (127.1.x.y), so the per-client rate limiter
-//! sees a LAN of separate hosts. Clients send at a fixed rate (open loop)
+//! sees a LAN of separate hosts. Only Linux assigns all of 127.0.0.0/8 to
+//! loopback: elsewhere every client is 127.0.0.1, and the simulated
+//! server's per-client limits are lifted. Clients send at a fixed rate (open loop)
 //! and pick names from a Zipf distribution, like real traffic: a few
 //! names are very popular, most are rare.
 
@@ -272,6 +274,11 @@ fn start_sim(o: &Opts) -> (SocketAddr, Vec<String>, Sim) {
     let mut cfg = Config::default();
     cfg.server.rate_limit.rate = 1000.0;
     cfg.server.rate_limit.burst = 2000.0;
+    if !OWN_LOOPBACK_ADDRS {
+        cfg.server.rate_limit.rate = 1e9;
+        cfg.server.rate_limit.burst = 1e9;
+        cfg.udp.max_inflight_per_client = cfg.udp.max_inflight;
+    }
     let mut recursor_cfg = RecursorConfig {
         root_hints: vec![("a.root.bench".parse().unwrap(), IpAddr::V4(root_ip))],
         ipv6: false,
@@ -425,8 +432,11 @@ impl Stats {
     }
 }
 
+/// Can a client bind any address in 127.0.0.0/8?
+const OWN_LOOPBACK_ADDRS: bool = cfg!(target_os = "linux");
+
 fn client_addr(i: usize, server: SocketAddr) -> SocketAddr {
-    let ip = if server.ip().is_loopback() && server.is_ipv4() {
+    let ip = if OWN_LOOPBACK_ADDRS && server.ip().is_loopback() && server.is_ipv4() {
         IpAddr::V4(Ipv4Addr::new(127, 1, (i / 250) as u8, (i % 250 + 1) as u8))
     } else if server.is_ipv4() {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
@@ -594,6 +604,15 @@ fn report(o: &Opts, s: &Stats, sim: Option<&Sim>) {
             "memory      rss {}, peak {} (bench process, clients included)",
             field("VmRSS:"),
             field("VmHWM:")
+        );
+    } else if let Ok(out) = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+    {
+        let rss = String::from_utf8_lossy(&out.stdout);
+        println!(
+            "memory      rss {} kB (bench process, clients included)",
+            rss.trim()
         );
     }
 }

@@ -6,6 +6,7 @@ use std::time::Duration;
 use dnsink::clock::SystemClock;
 use dnsink::config::reload::Live;
 use dnsink::config::{self, Config};
+use dnsink::fdlimit;
 use dnsink::recursor::Recursor;
 use dnsink::server::tcp;
 use dnsink::server::tls::{self, CertStore};
@@ -144,6 +145,13 @@ async fn run(path: Option<PathBuf>, text: String, cfg: Config) -> Result<(), Str
     match &path {
         Some(p) => tracing::info!("config: {}", p.display()),
         None => tracing::info!("no config file, using built-in defaults"),
+    }
+    if let Some(n) = fdlimit::raise(fdlimit::WANTED)
+        && n < fdlimit::ENOUGH
+    {
+        tracing::warn!(
+            "the open-file limit is only {n}: under load, queries can fail for lack of sockets"
+        );
     }
     let clock = SystemClock::shared();
 

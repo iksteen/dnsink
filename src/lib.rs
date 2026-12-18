@@ -5,6 +5,7 @@ pub mod cache;
 pub mod clock;
 pub mod config;
 pub mod dnssec;
+pub mod fdlimit;
 pub mod overrides;
 pub mod recursor;
 pub mod server;

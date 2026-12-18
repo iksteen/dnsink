@@ -296,6 +296,7 @@ dependencies = [
  "quinn",
  "rand",
  "rcgen",
+ "rustix",
  "rustls",
  "serde",
  "siphasher",

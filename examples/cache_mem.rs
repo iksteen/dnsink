@@ -20,13 +20,13 @@ use dnsink::wire::{Class, Name, RData, RType, Rcode, Record};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn rss_kib() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            let line = s.lines().find(|l| l.starts_with("VmRSS:"))?.to_owned();
-            line.split_whitespace().nth(1)?.parse().ok()
-        })
-        .unwrap_or(0)
+    // ps rather than /proc, which macOS doesn't have.
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .expect("ps");
+    let rss = String::from_utf8_lossy(&out.stdout);
+    rss.trim().parse().expect("RSS from ps")
 }
 
 fn main() {
