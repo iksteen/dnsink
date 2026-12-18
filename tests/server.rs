@@ -265,3 +265,46 @@ async fn hostile_slow_queries_from_one_client_dont_starve_the_others() {
         "other clients keep their share of the in-flight budget"
     );
 }
+
+/// A wildcard listener on a host with several addresses: clients ignore a
+/// reply from any address but the one they asked. Linux only, because it
+/// needs a second address and 127.0.0.2 always exists there.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn udp_replies_come_from_the_address_that_was_asked() {
+    let overrides = OverrideSet::new(
+        vec![Override {
+            pattern: "*.lan".parse().unwrap(),
+            action: Action::Records(vec![RData::A(Ipv4Addr::new(192, 168, 1, 7))]),
+            ttl: None,
+        }],
+        5,
+    )
+    .unwrap();
+    let handler = Arc::new(Handler::new(
+        ServerConfig::default(),
+        AccessList::default(),
+        Arc::new(overrides),
+        Stall,
+        SystemClock::shared(),
+    ));
+    let sock = Arc::new(dnsink::server::bind::udp("0.0.0.0:0".parse().unwrap()).unwrap());
+    let port = sock.local_addr().unwrap().port();
+    let task = tokio::spawn(udp::serve(sock, handler, UdpConfig::default()));
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buf = [0u8; 512];
+    for (id, asked) in ["127.0.0.1", "127.0.0.2", "127.9.8.7"].iter().enumerate() {
+        let asked: SocketAddr = format!("{asked}:{port}").parse().unwrap();
+        client
+            .send_to(&query(id as u16, "nas.lan"), asked)
+            .await
+            .unwrap();
+        let (_, from) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, asked);
+    }
+    task.abort();
+}

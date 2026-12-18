@@ -10,6 +10,7 @@ pub mod cookies;
 pub mod doh;
 pub mod doq;
 pub mod limits;
+pub mod pktinfo;
 pub mod quic;
 pub mod rrl;
 pub mod tcp;

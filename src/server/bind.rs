@@ -17,9 +17,11 @@ fn socket(addr: SocketAddr, ty: Type, proto: Protocol) -> io::Result<Socket> {
     Ok(s)
 }
 
+/// For plain DNS: reports the local address of every datagram (`pktinfo`).
 /// Must be called inside a tokio runtime.
 pub fn udp(addr: SocketAddr) -> io::Result<UdpSocket> {
     let s = socket(addr, Type::DGRAM, Protocol::UDP)?;
+    super::pktinfo::enable(&s, addr.is_ipv6())?;
     s.bind(&addr.into())?;
     UdpSocket::from_std(s.into())
 }

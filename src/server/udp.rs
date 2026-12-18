@@ -6,7 +6,7 @@ use tokio::net::UdpSocket;
 
 use super::acl::canonical;
 use super::limits::ConnectionLimiter;
-use super::{Handler, Resolver, Transport};
+use super::{Handler, Resolver, Transport, pktinfo};
 
 /// Queries larger than this are not legitimate; the excess is cut off and
 /// the query then fails to parse.
@@ -31,12 +31,14 @@ impl Default for UdpConfig {
     }
 }
 
-/// Serve queries on `socket` until the task is aborted.
+/// Serve queries on `socket` until the task is aborted. Sockets from
+/// [`super::bind::udp`] reply from the address each query was sent to.
 pub async fn serve<R: Resolver>(socket: Arc<UdpSocket>, handler: Arc<Handler<R>>, cfg: UdpConfig) {
     let inflight = ConnectionLimiter::new(cfg.max_inflight, cfg.max_inflight_per_client);
     let mut buf = vec![0u8; MAX_QUERY_LEN];
+    let mut receiver = pktinfo::Receiver::default();
     loop {
-        let (len, peer) = match socket.recv_from(&mut buf).await {
+        let (len, peer, local) = match receiver.recv_from(&socket, &mut buf).await {
             Ok(r) => r,
             Err(e) => {
                 // ICMP errors from earlier sends surface here; keep going.
@@ -53,7 +55,7 @@ pub async fn serve<R: Resolver>(socket: Arc<UdpSocket>, handler: Arc<Handler<R>>
         let handler = handler.clone();
         tokio::spawn(async move {
             if let Some(resp) = handler.handle(&query, peer.ip(), Transport::Udp).await
-                && let Err(e) = socket.send_to(&resp, peer).await
+                && let Err(e) = pktinfo::send_to(&socket, &resp, peer, local).await
             {
                 tracing::debug!("udp send to {peer} failed: {e}");
             }

@@ -309,7 +309,6 @@ It's a single async process (tokio). [`CLAUDE.md`](CLAUDE.md) describes the desi
 
 ## Known limitations
 
-- If the server has several addresses in the same network, UDP replies can come from a different address than the one asked, and clients ignore those. List each address in `listen` instead of using the wildcard.
 - Root key rollovers aren't picked up automatically (RFC 5011). The 2017 and 2024 root keys are built in; a later one needs an update or the `trust_anchors` setting.
 
 ## Development
