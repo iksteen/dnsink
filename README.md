@@ -192,7 +192,7 @@ systemd-resolved keeps a small DNS server on `127.0.0.53`, port 53. That conflic
 listen = ["127.0.0.1:53", "[::1]:53", "192.168.1.10:53"]
 ```
 
-Then send the machine's own lookups to dnsink, in `/etc/systemd/resolved.conf.d/dnsink.conf`:
+Then send the machine's own lookups to dnsink. Create `/etc/systemd/resolved.conf.d/dnsink.conf` (and the directory, if needed):
 
 ```ini
 [Resolve]
@@ -227,11 +227,30 @@ resolvectl query example.com
 
 dnsink never uses the system's resolver for its own lookups, so the two can't end up in a loop.
 
-### On other machines
+### On your other Linux machines
 
-DHCP is enough for most clients. To set a Linux client by hand, use the same file there with `DNS=192.168.1.10` and `Domains=~.`, without `DNSStubListener`.
+You normally don't have to do anything: they get dnsink's address from your router through DHCP, and resolved uses it.
 
-To encrypt those lookups, give dnsink a certificate and a DNS-over-TLS listener:
+Set it by hand only on a machine that should use dnsink no matter what DHCP says. On that machine, create `/etc/systemd/resolved.conf.d/dnsink.conf`, with the address of your dnsink server:
+
+```ini
+[Resolve]
+DNS=192.168.1.10
+Domains=~.
+```
+
+Then apply and check it:
+
+```sh
+sudo systemctl restart systemd-resolved
+resolvectl query example.com
+```
+
+### Encrypting lookups between a client and dnsink
+
+This is optional. It uses DNS over TLS, and needs a certificate for a name you own, such as `dns.example.com`.
+
+**On the dnsink server**, add this to `dnsink.toml`, restart dnsink, and allow TCP port 853 in the firewall:
 
 ```toml
 [tls]
@@ -240,7 +259,9 @@ key = "/etc/dnsink/tls/privkey.pem"
 dot = ["0.0.0.0:853", "[::]:853"]
 ```
 
-The comments in [`dist/dnsink.service`](dist/dnsink.service) explain how to let the service read the key. On the client:
+dnsink runs as an unprivileged user, so it must be able to read the key. The comments in [`dist/dnsink.service`](dist/dnsink.service) show how to arrange that.
+
+**On the client**, use this as `/etc/systemd/resolved.conf.d/dnsink.conf`. The part after `#` is the name on the certificate:
 
 ```ini
 [Resolve]
@@ -249,7 +270,7 @@ Domains=~.
 DNSOverTLS=yes
 ```
 
-The name after `#` must match the certificate.
+Then restart resolved as above. With `DNSOverTLS=yes`, lookups fail rather than fall back to unencrypted DNS.
 
 ### Things to watch for
 
