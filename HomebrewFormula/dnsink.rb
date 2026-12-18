@@ -3,9 +3,9 @@
 # dnsink for macOS, built from source.
 #
 # This repository is itself the tap: Homebrew reads formulae from a tap's
-# HomebrewFormula/. Tap it from wherever it lives, a URL or a local path:
+# HomebrewFormula/. A local path to a clone works in place of the URL:
 #
-#   brew tap iksteen/dnsink <repository>
+#   brew tap iksteen/dnsink https://github.com/iksteen/dnsink
 #   brew install --HEAD iksteen/dnsink/dnsink
 #
 # HEAD-only: there is no release yet for a url and sha256 to point at. Add
@@ -13,6 +13,7 @@
 class Dnsink < Formula
   desc "Caching, recursive DNS resolver for your own network"
   homepage "https://github.com/iksteen/dnsink"
+  license "MIT"
   # The tap's own clone, so the formula and the source always match, and
   # `brew update` brings in both.
   head "file://#{File.expand_path("..", __dir__)}", using: :git, branch: "main"

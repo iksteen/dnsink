@@ -14,9 +14,11 @@ It runs on Linux (x86_64 and ARM64) and on macOS.
 
 ## Quick start
 
-You need a current stable Rust toolchain and a C compiler. From a checkout:
+You need a current stable Rust toolchain and a C compiler.
 
 ```sh
+git clone https://github.com/iksteen/dnsink
+cd dnsink
 cargo build --release
 cat > dev.toml <<'EOF'
 [server]
@@ -128,7 +130,7 @@ Lists are cheap: 550,000 names take about 8 MB of memory. There's no dashboard, 
 This repository is its own Homebrew tap. Homebrew builds dnsink from source, then one command creates the unprivileged account it runs as:
 
 ```sh
-brew tap iksteen/dnsink <URL or path of this repository>
+brew tap iksteen/dnsink https://github.com/iksteen/dnsink
 brew install --HEAD iksteen/dnsink/dnsink
 sudo dnsink-setup
 ```
@@ -413,3 +415,7 @@ It's a single async process (tokio). [`CLAUDE.md`](CLAUDE.md) describes the desi
 cargo test --test recursor_live -- --ignored     # resolve real names from the root servers
 RUST_LOG=dnsink::recursor=trace cargo run -- -c dev.toml   # log every upstream query
 ```
+
+## Licence
+
+[MIT](LICENSE)

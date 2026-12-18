@@ -2,6 +2,9 @@
 name = "dnsink"
 version = "0.1.0"
 edition = "2024"
+description = "Caching, recursive DNS resolver for your own network"
+repository = "https://github.com/iksteen/dnsink"
+license = "MIT"
 
 [features]
 # Exposes the simulated network (dnsink::sim) to integration tests.
