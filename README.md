@@ -112,7 +112,7 @@ brew install --HEAD iksteen/dnsink/dnsink
 sudo dnsink-setup
 ```
 
-Edit the config, `$(brew --prefix)/etc/dnsink/dnsink.toml`, and start the service. It also starts at every boot, before anyone logs in:
+Edit the config, `$(brew --prefix)/etc/dnsink/dnsink.toml`, and start the service. It also starts at every boot (with FileVault on, only [once the disk is unlocked](#notes-for-macos)):
 
 ```sh
 dnsink -c "$(brew --prefix)/etc/dnsink/dnsink.toml" --check
@@ -149,7 +149,7 @@ The [notes for macOS](#notes-for-macos) below also apply.
 
    For the disk cache, set `[cache] dir = "/var/db/dnsink"` in the config.
 
-3. Check the config, then start the service. It also starts at every boot, before anyone logs in:
+3. Check the config, then start the service. It also starts at every boot (with FileVault on, only [once the disk is unlocked](#notes-for-macos)):
 
    ```sh
    dnsink -c /etc/dnsink/dnsink.toml --check
@@ -176,6 +176,7 @@ To manage it:
   ```
 
   If that isn't it, macOS's local network privacy may be blocking the unprivileged account. Run dnsink as root instead. With Homebrew, stop the service and start it without `--sudo-service-user`. Otherwise, remove `UserName` and `GroupName` from the plist, then unload and bootstrap it again.
+- **FileVault:** after a power cut or a normal restart, nothing runs until someone unlocks the disk, so your network has no DNS until then. From macOS 26 you can do that over SSH if Remote Login is on. Use the Mac's IP address and your password, because keys don't work at that point: `ssh -o PubkeyAuthentication=no you@192.168.1.10`. The connection drops while the Mac finishes starting. For a planned restart, `sudo fdesetup authrestart` skips the unlock.
 - **Logs:** the log file isn't rotated. At the default level it only gets startup, reload and problem messages.
 
 ## systemd-resolved
