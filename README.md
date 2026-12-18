@@ -40,7 +40,7 @@ Every setting has a default, so an empty file works. [`dnsink.example.toml`](dns
 
 ```toml
 [cache]
-dir = "/var/cache/dnsink"          # /var/db/dnsink on macOS
+dir = "/var/cache/dnsink"          # on macOS, see the install steps
 
 [overrides.names]
 "nas.home.lan" = "192.168.1.10"
@@ -102,7 +102,35 @@ Check a file with `dnsink -c FILE --check`. dnsink reloads its config when the f
 
 6. Test from another machine with `dig @192.168.1.10 example.com`, using the server's address. Then set that address as the DNS server in your router's DHCP settings. Don't list a public resolver as the second server: clients would use it at random and miss your local names.
 
-## Install on macOS (launchd)
+## Install on macOS (Homebrew)
+
+This repository is its own Homebrew tap. Homebrew builds dnsink from source, then one command creates the unprivileged account it runs as:
+
+```sh
+brew tap iksteen/dnsink <URL or path of this repository>
+brew install --HEAD iksteen/dnsink/dnsink
+sudo dnsink-setup
+```
+
+Edit the config, `$(brew --prefix)/etc/dnsink/dnsink.toml`, and start the service. It also starts at every boot, before anyone logs in:
+
+```sh
+dnsink -c "$(brew --prefix)/etc/dnsink/dnsink.toml" --check
+sudo brew services start dnsink --sudo-service-user _dnsink
+sudo cat "$(brew --prefix)/var/log/dnsink/dnsink.log"
+```
+
+Always pass `--sudo-service-user _dnsink`: without it, dnsink runs as root.
+
+Test it from another machine, then point DHCP at it, as in step 6 for Linux. For the Mac itself: `sudo networksetup -setdnsservers Ethernet 127.0.0.1`.
+
+- **Restart:** `sudo brew services restart dnsink --sudo-service-user _dnsink`
+- **Upgrade:** `brew update && brew upgrade --fetch-HEAD dnsink`, then restart. Your config is kept; a changed default appears next to it as `dnsink.toml.default`.
+- **Uninstall:** `sudo brew services stop dnsink && brew uninstall dnsink`. This leaves the config, cache, log and account. To remove the account: `sudo dscl . -delete /Users/_dnsink; sudo dscl . -delete /Groups/_dnsink`.
+
+The [notes for macOS](#notes-for-macos) below also apply.
+
+## Install on macOS without Homebrew
 
 1. Build and install the binary and config. `/usr/local/bin` may not exist yet:
 
@@ -113,29 +141,15 @@ Check a file with `dnsink -c FILE --check`. dnsink reloads its config when the f
    sudo install -m 644 dnsink.example.toml /etc/dnsink/dnsink.toml
    ```
 
-2. Create the unprivileged account it runs as. This uses ID 450; if this command prints anything, pick another free ID from 450 to 499:
+2. Create the unprivileged account it runs as, `_dnsink`, and its directories `/var/db/dnsink` and `/var/log/dnsink`:
 
    ```sh
-   dscl . -list /Users UniqueID | grep -w 450; dscl . -list /Groups PrimaryGroupID | grep -w 450
+   sudo dist/macos-setup.sh
    ```
 
-   ```sh
-   sudo dscl . -create /Groups/_dnsink PrimaryGroupID 450
-   sudo dscl . -create /Users/_dnsink UniqueID 450
-   sudo dscl . -create /Users/_dnsink PrimaryGroupID 450
-   sudo dscl . -create /Users/_dnsink UserShell /usr/bin/false
-   sudo dscl . -create /Users/_dnsink NFSHomeDirectory /var/empty
-   sudo dscl . -create /Users/_dnsink IsHidden 1
-   ```
+   For the disk cache, set `[cache] dir = "/var/db/dnsink"` in the config.
 
-3. Create its cache and log directories. For the disk cache, set `[cache] dir = "/var/db/dnsink"` in the config:
-
-   ```sh
-   sudo install -d -o _dnsink -g _dnsink -m 700 /var/db/dnsink
-   sudo install -d -o _dnsink -g _dnsink -m 755 /var/log/dnsink
-   ```
-
-4. Check the config, then start the service. It also starts at every boot, before anyone logs in:
+3. Check the config, then start the service. It also starts at every boot, before anyone logs in:
 
    ```sh
    dnsink -c /etc/dnsink/dnsink.toml --check
@@ -144,21 +158,24 @@ Check a file with `dnsink -c FILE --check`. dnsink reloads its config when the f
    sudo cat /var/log/dnsink/dnsink.log
    ```
 
-5. Test it from another machine, then point DHCP at it, as in step 6 for Linux. For the Mac itself: `sudo networksetup -setdnsservers Ethernet 127.0.0.1`.
+4. Test it from another machine, then point DHCP at it, as in step 6 for Linux.
 
-Good to know:
+To manage it:
 
 - **Restart:** `sudo launchctl kickstart -k system/org.thegraveyard.dnsink`
 - **Stop and unload:** `sudo launchctl bootout system/org.thegraveyard.dnsink`
+
+### Notes for macOS
+
 - **Listen addresses:** keep the default wildcard addresses. Binding port 53 on a specific address needs root on macOS.
 - **The Mac gets answers but other devices don't:** if the macOS firewall is on, allow dnsink:
 
   ```sh
-  sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add /usr/local/bin/dnsink
-  sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp /usr/local/bin/dnsink
+  sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add "$(which dnsink)"
+  sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp "$(which dnsink)"
   ```
 
-  If that isn't it, macOS's local network privacy may be blocking the unprivileged account. Remove `UserName` and `GroupName` from the plist to run as root, then unload and bootstrap it again.
+  If that isn't it, macOS's local network privacy may be blocking the unprivileged account. Run dnsink as root instead. With Homebrew, stop the service and start it without `--sudo-service-user`. Otherwise, remove `UserName` and `GroupName` from the plist, then unload and bootstrap it again.
 - **Logs:** the log file isn't rotated. At the default level it only gets startup, reload and problem messages.
 
 ## systemd-resolved
