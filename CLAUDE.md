@@ -93,7 +93,8 @@ Implementation follows the phased plan in `PLAN.md` (test-first, security featur
 - `dist/dnsink.service`: a hardened systemd unit (DynamicUser, `CAP_NET_BIND_SERVICE` only, a syscall filter, `MemoryDenyWriteExecute`, `--check` before start, SIGHUP on reload). It sets `MIMALLOC_PURGE_DELAY=0` and `MIMALLOC_ARENA_EAGER_COMMIT=0`: with them, RSS stays near 1.1× the cache budget under churn instead of 1.6×, at no measurable throughput cost.
 - `dist/org.thegraveyard.dnsink.plist`: the launchd daemon for macOS, run as the role account `_dnsink`, which `dist/macos-setup.sh` creates along with the cache and log directories. It relies on the wildcard listeners: only root may bind port 53 on a specific address there.
 - `HomebrewFormula/dnsink.rb`: the Homebrew formula. The repository is its own tap, and the formula builds from the tap's clone, so only committed work gets built. Its `service` block mirrors the launchd plist: change both. `brew services` only drops root with `--sudo-service-user _dnsink`.
-- `.github/workflows/ci.yml`: runs `ci.sh` on Linux (x86_64, ARM64) and macOS, builds both static binaries and runs each as the real systemd service, installs the Homebrew formula and runs its service as `_dnsink`, and fuzzes every target for 20 s (5 min weekly). Actions are pinned by commit hash, zig by checksum.
+- `.github/workflows/ci.yml`: runs `ci.sh` on Linux (x86_64, ARM64) and macOS, builds both static binaries and runs each as the real systemd service, installs the Homebrew formula and runs its service as `_dnsink`, collects the licence notices (`dist/third-party.sh`; a dependency whose licence isn't in `about.toml` fails), and fuzzes every target for 20 s (5 min weekly). Actions are pinned by commit hash, zig by checksum.
+- `release.sh`: bumps the version (also through `-dev.N` and then `-rc.N` pre-releases, with one counter for both; never back to dev, which sorts before rc), commits, tags and pushes. The tag starts `.github/workflows/release.yml`, which runs all of `ci.yml`, packages the Linux binaries that run tested plus a macOS one, and publishes the GitHub release, with the commit titles since the previous one as notes. Started by hand (`gh workflow run release.yml`) it's a dry run without publishing.
 - `README.md`: user documentation, including the install steps and the systemd-resolved and Tailscale setups. Keep it in step with the config, the service files and the listeners' behaviour.
 
 Every parser of untrusted bytes needs a "never panics" proptest and a fuzz target. Tests for hostile input are named `hostile_*`, amplification defences `amplification_*`, anti-spoofing `spoof_*`.
@@ -109,6 +110,7 @@ cargo test <name_substring>      # tests whose path contains the substring
 cargo test -- --exact mod::test  # one exact test
 cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt                        # format (cargo fmt --check in CI)
+./release.sh patch|minor|major [dev|rc]   # also dev, rc, release; release from main: publishes to GitHub, so only when asked
 ./ci.sh                          # fmt check + clippy -D warnings + tests; must pass before a phase is done
 cargo +nightly fuzz run parse_message -- -max_total_time=60   # needs cargo-fuzz; targets: parse_message, parse_name, dnssec, segment, config, doh, blocklist
 cargo build --release --target x86_64-unknown-linux-musl   # static-pie release build; needs `zig` (see below)

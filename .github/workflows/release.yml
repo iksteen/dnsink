@@ -1,0 +1,114 @@
+name: Release
+
+# release.sh pushes the tag. Started by hand, this is a dry run: it does
+# everything except publishing, and keeps the files as an artifact.
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-dev.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Nothing is released that doesn't pass CI, and the Linux binaries are the
+  # very ones CI ran as a service.
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  macos:
+    name: macOS binary (aarch64)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked
+      - name: Check that it answers
+        run: |
+          printf '%s\n' '[server]' 'listen = ["127.0.0.1:5300"]' \
+            '[overrides.names]' '"nas.home.lan" = "192.168.1.10"' > "$RUNNER_TEMP/test.toml"
+          target/release/dnsink -c "$RUNNER_TEMP/test.toml" &
+          test "$(dig @127.0.0.1 -p 5300 +tries=5 +time=2 +short nas.home.lan)" = 192.168.1.10
+          kill $!
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dnsink-aarch64-macos
+          path: target/release/dnsink
+          retention-days: 14
+
+  publish:
+    name: Package and publish
+    needs: [ci, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # For the commits since the previous release.
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dnsink-*
+          path: bin
+      - name: Package
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml"
+            exit 1
+          fi
+          mkdir release
+          for platform in x86_64-linux aarch64-linux aarch64-macos; do
+            name=dnsink-$version-$platform
+            mkdir "$name"
+            install -m755 "bin/dnsink-$platform/dnsink" "$name/"
+            cp LICENSE README.md dnsink.example.toml bin/dnsink-licenses/* "$name/"
+            case $platform in
+              *-linux) cp dist/dnsink.service "$name/" ;;
+              *-macos) cp dist/org.thegraveyard.dnsink.plist dist/macos-setup.sh "$name/" ;;
+            esac
+            tar --owner=0 --group=0 --numeric-owner -czf "release/$name.tar.gz" "$name"
+          done
+          "dnsink-$version-x86_64-linux/dnsink" --version | grep -Fx "dnsink $version"
+          cd release
+          sha256sum -- *.tar.gz | tee SHA256SUMS
+      - name: List the commits for the release notes
+        run: |
+          # A release lists everything since the previous real release, a
+          # pre-release what's new since the last one of any kind.
+          case $(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1) in
+            *-*) exclude= ;;
+            *) exclude='*-*' ;;
+          esac
+          previous=$(git describe --tags --abbrev=0 --match 'v*' --exclude "$exclude" HEAD^ 2>/dev/null || true)
+          git log --no-merges --format='- %s' "${previous:+$previous..}HEAD" |
+            grep -v '^- Release [0-9]' > notes.md || true
+          tee -a "$GITHUB_STEP_SUMMARY" < notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type != 'tag'
+        with:
+          name: release
+          path: |
+            release
+            notes.md
+          retention-days: 14
+      - name: Publish
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case $GITHUB_REF_NAME in
+            *-*) kind=--prerelease ;;
+            *) kind=--latest ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" --verify-tag $kind \
+            --title "dnsink ${GITHUB_REF_NAME#v}" --notes-file notes.md release/*

@@ -1,0 +1,16 @@
+dnsink is released under the MIT licence; see LICENSE. The binary also
+contains the software below, each part under its own licence. Rust's
+standard library, and musl in the Linux binaries, are covered by
+RUST-LIBRARY.html. The copyright notices of aws-lc are at the end.
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+  - {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

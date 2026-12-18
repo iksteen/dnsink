@@ -418,6 +418,16 @@ cargo test --test recursor_live -- --ignored     # resolve real names from the r
 RUST_LOG=dnsink::recursor=trace cargo run -- -c dev.toml   # log every upstream query
 ```
 
+To make a release, run `release.sh` on an up-to-date `main`. It raises the version, tags it and pushes; GitHub then runs all checks, builds the binaries and publishes the release, listing the titles of the commits since the previous one.
+
+```sh
+./release.sh minor         # 0.1.0       -> 0.2.0         also patch and major
+./release.sh minor dev     # 0.1.0       -> 0.2.0-dev.1   start a line of pre-releases
+./release.sh dev           # 0.2.0-dev.1 -> 0.2.0-dev.2   the next one
+./release.sh rc            # 0.2.0-dev.2 -> 0.2.0-rc.3    on to release candidates
+./release.sh release       # 0.2.0-rc.3  -> 0.2.0         the final release
+```
+
 ## Licence
 
-[MIT](LICENSE)
+[MIT](LICENSE). The release packages include the notices of the software dnsink is built with.
