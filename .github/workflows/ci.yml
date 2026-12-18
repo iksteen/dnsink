@@ -1,0 +1,178 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # Weekly, for what changes without a commit: new Rust and Homebrew
+  # versions, new runner images. Also fuzzes for longer.
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Lint and test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: ./ci.sh
+
+  # The static Linux binaries, each built on its own architecture, then run
+  # as the real systemd service with its sandbox.
+  static:
+    name: Static binary and service (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-latest
+            zig_sha256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+            zig_sha256: a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      ZIG: zig-${{ matrix.arch }}-linux-0.17.1
+      ZIG_SHA256: ${{ matrix.zig_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal -t "$TARGET" && rustup default stable
+      - name: Install zig
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o zig.tar.xz "https://ziglang.org/download/0.17.1/$ZIG.tar.xz"
+          echo "$ZIG_SHA256  zig.tar.xz" | sha256sum -c
+          tar xJf zig.tar.xz
+          echo "$RUNNER_TEMP/$ZIG" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked --target "$TARGET"
+      - name: Check that it is a static PIE
+        run: file "target/$TARGET/release/dnsink" | tee /dev/stderr | grep -q 'static-pie linked'
+      - name: Run it as a systemd service
+        run: |
+          sudo install -m755 "target/$TARGET/release/dnsink" /usr/local/bin/dnsink
+          sudo install -m644 dist/dnsink.service /etc/systemd/system/
+          sudo mkdir -p /etc/dnsink
+          # On loopback only: systemd-resolved has port 53 on 127.0.0.53.
+          sudo tee /etc/dnsink/dnsink.toml <<'EOF'
+          [server]
+          listen = ["127.0.0.1:53"]
+          [cache]
+          dir = "/var/cache/dnsink"
+          [overrides.names]
+          "nas.home.lan" = "192.168.1.10"
+          [blocking]
+          lists = ["/etc/dnsink/blocklist.txt"]
+          EOF
+          echo '||ads.example^' | sudo tee /etc/dnsink/blocklist.txt
+          sudo systemctl daemon-reload
+          ask() { dig @127.0.0.1 +tries=5 +time=2 +short "$@"; }
+          for action in start restart; do
+            sudo systemctl $action dnsink
+            test "$(ask nas.home.lan)" = 192.168.1.10
+            test "$(ask x.ads.example +tcp)" = 0.0.0.0
+          done
+          # Reload on request, with a changed config.
+          echo 'answer = "nxdomain"' | sudo tee -a /etc/dnsink/dnsink.toml
+          sudo systemctl reload dnsink
+          sleep 1
+          dig @127.0.0.1 x.ads.example | grep 'status: NXDOMAIN'
+          systemctl show dnsink -p ActiveState -p NRestarts | tee /dev/stderr | grep -q NRestarts=0
+          sudo ls /var/cache/dnsink/answers
+          sudo systemctl stop dnsink
+          test "$(systemctl show dnsink -p Result --value)" = success
+      - name: Service log
+        if: always()
+        run: sudo journalctl -u dnsink --no-pager
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dnsink-${{ matrix.arch }}-linux
+          path: target/${{ matrix.arch }}-unknown-linux-musl/release/dnsink
+          retention-days: 14
+
+  # Install with the formula from this checkout, and run the service as the
+  # README says.
+  homebrew:
+    name: Homebrew formula and service (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ENV_HINTS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install
+        run: |
+          # The formula builds branch `main` of its tap, so make that the
+          # commit under test.
+          git checkout -B main
+          brew tap iksteen/dnsink "$PWD"
+          brew install --HEAD iksteen/dnsink/dnsink
+      - run: brew test iksteen/dnsink/dnsink
+      - name: Run the service
+        run: |
+          config="$(brew --prefix)/etc/dnsink/dnsink.toml"
+          # [overrides.names] is the last section.
+          echo '"nas.home.lan" = "192.168.1.10"' >> "$config"
+          dnsink -c "$config" --check
+          sudo dnsink-setup
+          sudo brew services start dnsink --sudo-service-user _dnsink
+          test "$(dig @127.0.0.1 +tries=5 +time=2 +short nas.home.lan)" = 192.168.1.10
+          test "$(ps -axo user=,comm= | awk '$2 ~ /dnsink$/ {print $1}')" = _dnsink
+          sudo brew services stop dnsink
+      - name: Service log
+        if: always()
+        run: sudo cat "$(brew --prefix)/var/log/dnsink/dnsink.log"
+
+  fuzz:
+    name: Fuzz the parsers
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # Per target, in seconds.
+      FUZZ_TIME: ${{ github.event_name == 'schedule' && 300 || 20 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal && rustup default nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - run: cargo fuzz build
+      - run: cargo fuzz list | xargs -P 4 -I{} cargo fuzz run {} -- -max_total_time="$FUZZ_TIME" -print_final_stats=1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: fuzz-crashes
+          path: fuzz/artifacts
+          if-no-files-found: ignore

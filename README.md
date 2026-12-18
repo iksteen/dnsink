@@ -1,5 +1,7 @@
 # dnsink
 
+[![CI](https://github.com/iksteen/dnsink/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/iksteen/dnsink/actions/workflows/ci.yml)
+
 dnsink is a caching, recursive DNS resolver for your own network. It looks names up itself, starting at the root servers, so no ISP or public resolver sees all your queries. Run it on one machine and let DHCP point your other devices at it.
 
 - **Full recursion** with QNAME minimisation: each server is told only the part of the name it needs.
