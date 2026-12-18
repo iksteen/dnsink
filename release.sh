@@ -84,14 +84,21 @@ tag=v$new
 ! git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null || die "tag $tag already exists"
 
 # Until the commit is made, put the files back if anything fails.
-files="Cargo.toml Cargo.lock fuzz/Cargo.lock"
+files="Cargo.toml Cargo.lock fuzz/Cargo.lock HomebrewFormula/dnsink.rb"
 trap 'git checkout --quiet HEAD -- $files' EXIT
-awk -v new="$new" '
-    !done && /^version = "/ { print "version = \"" new "\""; done = 1; next }
-    { print }
-' Cargo.toml >Cargo.toml.new
-cat Cargo.toml.new >Cargo.toml
-rm Cargo.toml.new
+# sed's -i differs between Linux and macOS.
+replace() {
+    sed "$2" "$1" >"$1.new"
+    cat "$1.new" >"$1"
+    rm "$1.new"
+    grep -q "$3" "$1" || die "couldn't set the version in $1"
+}
+replace Cargo.toml "s/^version = \"$old\"\$/version = \"$new\"/" "^version = \"$new\"\$"
+# Homebrew installs real releases only.
+case "$new" in
+    *-*) ;;
+    *) replace HomebrewFormula/dnsink.rb "s/tag: \"v[^\"]*\"/tag: \"$tag\"/" "tag: \"$tag\"" ;;
+esac
 # Reading the metadata brings the lock files in line with the new version
 # and changes nothing else in them.
 cargo metadata --quiet --format-version 1 >/dev/null

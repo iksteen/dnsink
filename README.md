@@ -87,21 +87,49 @@ dnsink downloads the lists at once and checks for new versions daily. Hosts file
 
 Lists are cheap: 550,000 names take about 8 MB of memory. There's no dashboard, query log or per-device setting; if you want those, Pi-hole is the better choice. DNS blocking also can't remove ads served from the same name as the content, such as YouTube's.
 
+## Install
+
+| System | How |
+|---|---|
+| Arch Linux | [from the AUR](#install-on-arch-linux) |
+| Other Linux, x86_64 or ARM64 | [download the binary](#install-on-linux-systemd) |
+| macOS | [with Homebrew](#install-on-macos-homebrew) or [without](#install-on-macos-without-homebrew) |
+
+## Install on Arch Linux
+
+Install [`dnsink`](https://aur.archlinux.org/packages/dnsink) from the AUR, with your AUR helper or by hand:
+
+```sh
+git clone https://aur.archlinux.org/dnsink.git
+cd dnsink
+makepkg -si
+```
+
+If the machine runs systemd-resolved, [set that up first](#systemd-resolved). Then edit the config and start the service:
+
+```sh
+sudoedit /etc/dnsink/dnsink.toml
+sudo systemctl enable --now dnsink
+```
+
+The package turns the disk cache on. Continue with step 5 below.
+
 ## Install on Linux (systemd)
 
-1. Build and install the binary:
+1. Download the [latest release](https://github.com/iksteen/dnsink/releases/latest), check it and install the binary. It's static, so it runs on any distribution:
 
    ```sh
-   cargo build --release
-   sudo install -Dm755 target/release/dnsink /usr/local/bin/dnsink
+   repo=https://github.com/iksteen/dnsink
+   version=$(curl -fsSLo /dev/null -w '%{url_effective}' $repo/releases/latest | sed 's|.*/v||')
+   name=dnsink-$version-$(uname -m)-linux
+   curl -fLO $repo/releases/download/v$version/$name.tar.gz
+   curl -fsSL $repo/releases/download/v$version/SHA256SUMS | sha256sum -c --ignore-missing
+   tar xzf $name.tar.gz
+   cd $name
+   sudo install -Dm755 dnsink /usr/local/bin/dnsink
    ```
 
-   For a static binary that runs on any distribution, install [zig](https://ziglang.org) and build for musl. This also cross-compiles for ARM boards (`aarch64-unknown-linux-musl`):
-
-   ```sh
-   rustup target add x86_64-unknown-linux-musl
-   cargo build --release --target x86_64-unknown-linux-musl
-   ```
+   To build it yourself instead, see [Building from source](#building-from-source).
 
 2. Install the config. The service runs as an unprivileged user, so the file must be world-readable:
 
@@ -117,7 +145,7 @@ Lists are cheap: 550,000 names take about 8 MB of memory. There's no dashboard, 
 4. Install and start the service:
 
    ```sh
-   sudo install -m644 dist/dnsink.service /etc/systemd/system/
+   sudo install -m644 dnsink.service /etc/systemd/system/
    sudo systemctl daemon-reload
    sudo systemctl enable --now dnsink
    journalctl -u dnsink
@@ -127,13 +155,15 @@ Lists are cheap: 550,000 names take about 8 MB of memory. There's no dashboard, 
 
 6. Test from another machine with `dig @192.168.1.10 example.com`, using the server's address. Then set that address as the DNS server in your router's DHCP settings. Don't list a public resolver as the second server: clients would use it at random and miss your local names.
 
+To upgrade, repeat step 1 and run `sudo systemctl restart dnsink`.
+
 ## Install on macOS (Homebrew)
 
 This repository is its own Homebrew tap. Homebrew builds dnsink from source, then one command creates the unprivileged account it runs as:
 
 ```sh
 brew tap iksteen/dnsink https://github.com/iksteen/dnsink
-brew install --HEAD iksteen/dnsink/dnsink
+brew install iksteen/dnsink/dnsink
 sudo dnsink-setup
 ```
 
@@ -150,26 +180,38 @@ Always pass `--sudo-service-user _dnsink`: without it, dnsink runs as root.
 Test it from another machine, then point DHCP at it, as in step 6 for Linux. For the Mac itself: `sudo networksetup -setdnsservers Ethernet 127.0.0.1`.
 
 - **Restart:** `sudo brew services restart dnsink --sudo-service-user _dnsink`
-- **Upgrade:** `brew update && brew upgrade --fetch-HEAD dnsink`, then restart. Your config is kept; a changed default appears next to it as `dnsink.toml.default`.
+- **Upgrade:** `brew update && brew upgrade dnsink`, then restart. Your config is kept; a changed default appears next to it as `dnsink.toml.default`.
+- **Unreleased changes:** to run the latest `main`, `brew uninstall --force dnsink` and then `brew install --HEAD iksteen/dnsink/dnsink`. Your config is kept. Upgrade it with `brew upgrade --fetch-HEAD dnsink`. To go back to releases, uninstall it the same way and install without `--HEAD`.
 - **Uninstall:** `sudo brew services stop dnsink && brew uninstall dnsink`. This leaves the config, cache, log and account. To remove the account: `sudo dscl . -delete /Users/_dnsink; sudo dscl . -delete /Groups/_dnsink`.
 
 The [notes for macOS](#notes-for-macos) below also apply.
 
 ## Install on macOS without Homebrew
 
-1. Build and install the binary and config. `/usr/local/bin` may not exist yet:
+1. On Apple silicon, download the [latest release](https://github.com/iksteen/dnsink/releases/latest) and check it. Use `curl` as shown: the binary isn't signed, and macOS blocks it when it comes from a browser. On an Intel Mac, [build it from source](#building-from-source).
 
    ```sh
-   cargo build --release
+   repo=https://github.com/iksteen/dnsink
+   version=$(curl -fsSLo /dev/null -w '%{url_effective}' $repo/releases/latest | sed 's|.*/v||')
+   name=dnsink-$version-aarch64-macos
+   curl -fLO $repo/releases/download/v$version/$name.tar.gz
+   curl -fsSL $repo/releases/download/v$version/SHA256SUMS | grep $name | shasum -a 256 -c
+   tar xzf $name.tar.gz
+   cd $name
+   ```
+
+   Install the binary and config. `/usr/local/bin` may not exist yet:
+
+   ```sh
    sudo mkdir -p /usr/local/bin /etc/dnsink
-   sudo install -m 755 target/release/dnsink /usr/local/bin/dnsink
+   sudo install -m 755 dnsink /usr/local/bin/dnsink
    sudo install -m 644 dnsink.example.toml /etc/dnsink/dnsink.toml
    ```
 
 2. Create the unprivileged account it runs as, `_dnsink`, and its directories `/var/db/dnsink` and `/var/log/dnsink`:
 
    ```sh
-   sudo dist/macos-setup.sh
+   sudo ./macos-setup.sh
    ```
 
    For the disk cache, set `[cache] dir = "/var/db/dnsink"` in the config.
@@ -178,7 +220,7 @@ The [notes for macOS](#notes-for-macos) below also apply.
 
    ```sh
    dnsink -c /etc/dnsink/dnsink.toml --check
-   sudo install -m 644 dist/org.thegraveyard.dnsink.plist /Library/LaunchDaemons/
+   sudo install -m 644 org.thegraveyard.dnsink.plist /Library/LaunchDaemons/
    sudo launchctl bootstrap system /Library/LaunchDaemons/org.thegraveyard.dnsink.plist
    sudo cat /var/log/dnsink/dnsink.log
    ```
@@ -203,6 +245,23 @@ To manage it:
   If that isn't it, macOS's local network privacy may be blocking the unprivileged account. Run dnsink as root instead. With Homebrew, stop the service and start it without `--sudo-service-user`. Otherwise, remove `UserName` and `GroupName` from the plist, then unload and bootstrap it again.
 - **FileVault:** after a power cut or a normal restart, nothing runs until someone unlocks the disk, so your network has no DNS until then. From macOS 26 you can do that over SSH if Remote Login is on. Use the Mac's IP address and your password, because keys don't work at that point: `ssh -o PubkeyAuthentication=no you@192.168.1.10`. The connection drops while the Mac finishes starting. For a planned restart, `sudo fdesetup authrestart` skips the unlock.
 - **Logs:** the log file isn't rotated. At the default level it only gets startup, reload and problem messages.
+
+## Building from source
+
+You need a current stable Rust toolchain and a C compiler. From a checkout:
+
+```sh
+cargo build --release
+```
+
+The binary is `target/release/dnsink`. In the install steps above, use that instead of the downloaded one. The service files and `macos-setup.sh` are in `dist/`.
+
+For a static Linux binary, as in the releases, install [zig](https://ziglang.org) and build for musl. This also cross-compiles for ARM boards (`aarch64-unknown-linux-musl`):
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl
+```
 
 ## systemd-resolved
 
@@ -418,7 +477,7 @@ cargo test --test recursor_live -- --ignored     # resolve real names from the r
 RUST_LOG=dnsink::recursor=trace cargo run -- -c dev.toml   # log every upstream query
 ```
 
-To make a release, run `release.sh` on an up-to-date `main`. It raises the version, tags it and pushes; GitHub then runs all checks, builds the binaries and publishes the release, listing the titles of the commits since the previous one.
+To make a release, run `release.sh` on an up-to-date `main`. It raises the version, tags it and pushes; GitHub then runs all checks, builds the binaries and publishes the release, listing the titles of the commits since the previous one. Final releases also become what Homebrew installs; the AUR package is updated by hand.
 
 ```sh
 ./release.sh minor         # 0.1.0       -> 0.2.0         also patch and major

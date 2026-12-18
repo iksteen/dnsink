@@ -6,16 +6,15 @@
 # HomebrewFormula/. A local path to a clone works in place of the URL:
 #
 #   brew tap iksteen/dnsink https://github.com/iksteen/dnsink
-#   brew install --HEAD iksteen/dnsink/dnsink
-#
-# HEAD-only: there is no release yet for a url and sha256 to point at. Add
-# them here when there is.
+#   brew install iksteen/dnsink/dnsink
 class Dnsink < Formula
   desc "Caching, recursive DNS resolver for your own network"
   homepage "https://github.com/iksteen/dnsink"
+  # The latest release; release.sh updates the tag.
+  url "https://github.com/iksteen/dnsink.git", tag: "v0.2.0"
   license "MIT"
-  # The tap's own clone, so the formula and the source always match, and
-  # `brew update` brings in both.
+  # With --HEAD, what's on `main`: the tap's own clone, so the formula and the
+  # source always match, and `brew update` brings in both.
   head "file://#{File.expand_path("..", __dir__)}", using: :git, branch: "main"
 
   depends_on "rust" => :build
