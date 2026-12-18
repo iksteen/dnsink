@@ -33,6 +33,8 @@ LimitNOFILE=65536
 # Hand freed memory back to the OS at once: resident memory then stays near
 # 1.1x the cache budget instead of 1.6x, at no measurable cost in speed.
 Environment=MIMALLOC_PURGE_DELAY=0 MIMALLOC_ARENA_EAGER_COMMIT=0
+# No colour codes in the journal.
+Environment=NO_COLOR=1
 
 DynamicUser=yes
 CacheDirectory=dnsink

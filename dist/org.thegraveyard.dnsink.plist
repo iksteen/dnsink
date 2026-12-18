@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd daemon for dnsink on macOS. README.md has the install steps,
+  including creating the _dnsink role account and its directories.
+
+  macOS lets any user bind port 53 on the wildcard addresses (the default
+  listeners), but only root on a specific address such as 192.168.1.2:53.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.thegraveyard.dnsink</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/dnsink</string>
+        <string>-c</string>
+        <string>/etc/dnsink/dnsink.toml</string>
+    </array>
+
+    <key>UserName</key>
+    <string>_dnsink</string>
+    <key>GroupName</key>
+    <string>_dnsink</string>
+    <key>Umask</key>
+    <string>077</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <!-- Restart after a crash or an error, not after a clean exit. -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <!-- Time to write out the disk cache before launchd kills it. -->
+    <key>ExitTimeOut</key>
+    <integer>20</integer>
+    <!-- Anything else throttles the daemon's CPU and I/O. -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <!-- No colour codes in the log file. -->
+        <key>NO_COLOR</key>
+        <string>1</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/var/log/dnsink/dnsink.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/dnsink/dnsink.log</string>
+</dict>
+</plist>

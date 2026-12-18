@@ -1,0 +1,321 @@
+# dnsink
+
+dnsink is a caching, recursive DNS resolver for your own network. It looks names up itself, starting at the root servers, so no ISP or public resolver sees all your queries. Run it on one machine and let DHCP point your other devices at it.
+
+- **Full recursion** with QNAME minimisation: each server is told only the part of the name it needs.
+- **DNSSEC validation**, on by default. Forged or broken answers become SERVFAIL, with the reason attached.
+- **Local names and blocking** with whole-label wildcards at any position.
+- **Encrypted DNS** for clients: DNS over TLS, HTTPS (HTTP/1.1, 2 and 3) and QUIC, with post-quantum key exchange.
+- **A compact cache** in memory, and optionally on disk so it survives restarts.
+- **Safe defaults**: it answers only private networks, limits response rates, and caps the work a hostile nameserver can cause.
+
+It runs on Linux (x86_64 and ARM64) and on macOS.
+
+## Quick start
+
+You need a current stable Rust toolchain and a C compiler. From a checkout:
+
+```sh
+cargo build --release
+cat > dev.toml <<'EOF'
+[server]
+listen = ["127.0.0.1:5300"]
+
+[overrides.names]
+"nas.home.lan" = "192.168.1.10"
+EOF
+target/release/dnsink -c dev.toml
+```
+
+Then, in another terminal:
+
+```sh
+dig @127.0.0.1 -p 5300 example.com +dnssec    # look for "ad" in the flags: validated
+dig @127.0.0.1 -p 5300 nas.home.lan +short    # 192.168.1.10
+```
+
+## Configuration
+
+Every setting has a default, so an empty file works. [`dnsink.example.toml`](dnsink.example.toml) documents them all. A typical home setup:
+
+```toml
+[cache]
+dir = "/var/cache/dnsink"          # /var/db/dnsink on macOS
+
+[overrides.names]
+"nas.home.lan" = "192.168.1.10"
+"git.home.lan" = "CNAME nas.home.lan"
+"*.dev.home.lan" = "192.168.1.40"
+"??.ads.example" = "nxdomain"      # ads.example and everything below it
+```
+
+| Wildcard | Matches |
+|---|---|
+| `*` | exactly one label |
+| `**` | one or more labels |
+| `?` | zero or one label |
+| `??` | zero or more labels |
+
+If several patterns match, the most specific one wins. An overridden name never falls through to the internet: record types you didn't define get an empty answer. Override answers have a TTL of 5 seconds, so clients notice changes quickly.
+
+Check a file with `dnsink -c FILE --check`. dnsink reloads its config when the file changes. Access rules, overrides, rate limits and cookies apply at once; everything else needs a restart. If the new file has errors, dnsink logs them and keeps the running config.
+
+**Who may use it:** by default only loopback, private (RFC 1918, IPv6 ULA) and link-local addresses. Add other networks under `[access] allow`. Don't open dnsink to the whole internet.
+
+## Install on Linux (systemd)
+
+1. Build and install the binary:
+
+   ```sh
+   cargo build --release
+   sudo install -Dm755 target/release/dnsink /usr/local/bin/dnsink
+   ```
+
+   For a static binary that runs on any distribution, install [zig](https://ziglang.org) and build for musl. This also cross-compiles for ARM boards (`aarch64-unknown-linux-musl`):
+
+   ```sh
+   rustup target add x86_64-unknown-linux-musl
+   cargo build --release --target x86_64-unknown-linux-musl
+   ```
+
+2. Install the config. The service runs as an unprivileged user, so the file must be world-readable:
+
+   ```sh
+   sudo install -Dm644 dnsink.example.toml /etc/dnsink/dnsink.toml
+   sudoedit /etc/dnsink/dnsink.toml
+   ```
+
+   For the disk cache, set `[cache] dir = "/var/cache/dnsink"`; the service creates that directory.
+
+3. If the machine runs systemd-resolved, as Ubuntu and Fedora do, [set that up first](#systemd-resolved). Otherwise port 53 is taken and dnsink won't start.
+
+4. Install and start the service:
+
+   ```sh
+   sudo install -m644 dist/dnsink.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now dnsink
+   journalctl -u dnsink
+   ```
+
+5. Allow UDP and TCP port 53 from your LAN in the firewall, if there is one.
+
+6. Test from another machine with `dig @192.168.1.10 example.com`, using the server's address. Then set that address as the DNS server in your router's DHCP settings. Don't list a public resolver as the second server: clients would use it at random and miss your local names.
+
+## Install on macOS (launchd)
+
+1. Build and install the binary and config. `/usr/local/bin` may not exist yet:
+
+   ```sh
+   cargo build --release
+   sudo mkdir -p /usr/local/bin /etc/dnsink
+   sudo install -m 755 target/release/dnsink /usr/local/bin/dnsink
+   sudo install -m 644 dnsink.example.toml /etc/dnsink/dnsink.toml
+   ```
+
+2. Create the unprivileged account it runs as. This uses ID 450; if this command prints anything, pick another free ID from 450 to 499:
+
+   ```sh
+   dscl . -list /Users UniqueID | grep -w 450; dscl . -list /Groups PrimaryGroupID | grep -w 450
+   ```
+
+   ```sh
+   sudo dscl . -create /Groups/_dnsink PrimaryGroupID 450
+   sudo dscl . -create /Users/_dnsink UniqueID 450
+   sudo dscl . -create /Users/_dnsink PrimaryGroupID 450
+   sudo dscl . -create /Users/_dnsink UserShell /usr/bin/false
+   sudo dscl . -create /Users/_dnsink NFSHomeDirectory /var/empty
+   sudo dscl . -create /Users/_dnsink IsHidden 1
+   ```
+
+3. Create its cache and log directories. For the disk cache, set `[cache] dir = "/var/db/dnsink"` in the config:
+
+   ```sh
+   sudo install -d -o _dnsink -g _dnsink -m 700 /var/db/dnsink
+   sudo install -d -o _dnsink -g _dnsink -m 755 /var/log/dnsink
+   ```
+
+4. Check the config, then start the service. It also starts at every boot, before anyone logs in:
+
+   ```sh
+   dnsink -c /etc/dnsink/dnsink.toml --check
+   sudo install -m 644 dist/org.thegraveyard.dnsink.plist /Library/LaunchDaemons/
+   sudo launchctl bootstrap system /Library/LaunchDaemons/org.thegraveyard.dnsink.plist
+   sudo cat /var/log/dnsink/dnsink.log
+   ```
+
+5. Test it from another machine, then point DHCP at it, as in step 6 for Linux. For the Mac itself: `sudo networksetup -setdnsservers Ethernet 127.0.0.1`.
+
+Good to know:
+
+- **Restart:** `sudo launchctl kickstart -k system/org.thegraveyard.dnsink`
+- **Stop and unload:** `sudo launchctl bootout system/org.thegraveyard.dnsink`
+- **Listen addresses:** keep the default wildcard addresses. Binding port 53 on a specific address needs root on macOS.
+- **The Mac gets answers but other devices don't:** if the macOS firewall is on, allow dnsink:
+
+  ```sh
+  sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add /usr/local/bin/dnsink
+  sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp /usr/local/bin/dnsink
+  ```
+
+  If that isn't it, macOS's local network privacy may be blocking the unprivileged account. Remove `UserName` and `GroupName` from the plist to run as root, then unload and bootstrap it again.
+- **Logs:** the log file isn't rotated. At the default level it only gets startup, reload and problem messages.
+
+## systemd-resolved
+
+### On the machine running dnsink
+
+systemd-resolved keeps a small DNS server on `127.0.0.53`, port 53. That conflicts with dnsink's default of listening on every address: dnsink exits with `can't listen on 0.0.0.0:53: Address in use`. There are two ways to run both.
+
+**Option 1: keep both (recommended, and best with Tailscale).** Give dnsink specific addresses, including the server's fixed LAN address:
+
+```toml
+[server]
+listen = ["127.0.0.1:53", "[::1]:53", "192.168.1.10:53"]
+```
+
+Then send the machine's own lookups to dnsink, in `/etc/systemd/resolved.conf.d/dnsink.conf`:
+
+```ini
+[Resolve]
+DNS=127.0.0.1
+Domains=~.
+```
+
+`Domains=~.` makes dnsink the preferred server for all names, over the one your network hands out. VPNs that claim their own domains keep working.
+
+**Option 2: free port 53.** This suits a dedicated server: dnsink can keep its default listeners. Turn resolved's own DNS server off in the same file:
+
+```ini
+[Resolve]
+DNS=127.0.0.1
+Domains=~.
+DNSStubListener=no
+```
+
+`/etc/resolv.conf` usually points programs at `127.0.0.53`, which is now gone, so switch it to resolved's list of real servers:
+
+```sh
+sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+```
+
+Either way, apply it in this order:
+
+```sh
+sudo systemctl restart systemd-resolved
+sudo systemctl restart dnsink
+resolvectl query example.com
+```
+
+dnsink never uses the system's resolver for its own lookups, so the two can't end up in a loop.
+
+### On other machines
+
+DHCP is enough for most clients. To set a Linux client by hand, use the same file there with `DNS=192.168.1.10` and `Domains=~.`, without `DNSStubListener`.
+
+To encrypt those lookups, give dnsink a certificate and a DNS-over-TLS listener:
+
+```toml
+[tls]
+cert = "/etc/dnsink/tls/fullchain.pem"
+key = "/etc/dnsink/tls/privkey.pem"
+dot = ["0.0.0.0:853", "[::]:853"]
+```
+
+The comments in [`dist/dnsink.service`](dist/dnsink.service) explain how to let the service read the key. On the client:
+
+```ini
+[Resolve]
+DNS=192.168.1.10#dns.example.com
+Domains=~.
+DNSOverTLS=yes
+```
+
+The name after `#` must match the certificate.
+
+### Things to watch for
+
+- Leave `DNSSEC=` in resolved at `no`. dnsink already validates, and your local names aren't signed, so resolved would reject them.
+- Don't use `.local` for local names: resolved looks those up with multicast DNS instead. `home.lan` or a subdomain of a domain you own works.
+
+## Tailscale
+
+With Tailscale, your devices can use dnsink, including your local names, wherever they are.
+
+1. **Allow Tailscale clients.** Their IPv4 range, `100.64.0.0/10`, is also used by ISPs, so it's off by default. Tailscale's IPv6 addresses are already allowed.
+
+   ```toml
+   [access]
+   allow = ["private", "100.64.0.0/10"]
+   ```
+
+2. **Listen on the Tailscale address.** The default listeners already do. If you list addresses, add the output of `tailscale ip -4`:
+
+   ```toml
+   [server]
+   listen = ["127.0.0.1:53", "[::1]:53", "192.168.1.10:53", "100.101.2.3:53"]
+   ```
+
+   dnsink can't start until that address exists. The service retries every 2 seconds, but it's tidier to start it after Tailscale. Run `sudo systemctl edit dnsink` and add:
+
+   ```ini
+   [Unit]
+   After=tailscaled.service
+   ```
+
+3. **Test it** from another Tailscale device: `dig @100.101.2.3 example.com`. If you've restricted access between devices in Tailscale, allow TCP and UDP port 53 to this machine.
+
+4. **Point your tailnet at it.** On the [DNS page](https://console.tailscale.com/admin/dns) of the admin console, choose **Add nameserver**, then **Custom**, and enter the Tailscale address. Then pick one:
+   - **All lookups:** turn on **Override DNS servers**. When dnsink is down, lookups on those devices fail, unless you add a second nameserver.
+   - **Local names only:** restrict the nameserver to your own domain, such as `home.lan` (split DNS). Everything else keeps using the device's normal DNS.
+
+Good to know:
+
+- **MagicDNS** keeps working. Tailscale answers `*.ts.net` names on each device, and dnsink never sees them.
+- **On the dnsink machine itself**, use option 1 above if it runs systemd-resolved: it then sends `ts.net` names to Tailscale and the rest to dnsink. If you don't need MagicDNS there, `sudo tailscale set --accept-dns=false` keeps Tailscale away from its DNS settings.
+- **Use the Tailscale address, not the LAN address through a subnet router.** A subnet router hides devices behind its own address, so dnsink would see them as one client sharing one rate limit.
+- **On Linux clients**, names under a search domain handed out by the local network still go to that network's DNS server, even with the override on. [Tailscale's Linux DNS page](https://tailscale.com/docs/reference/linux-dns) has the fix.
+
+## How it works
+
+```
+ clients ── UDP · TCP · DoT · DoH · DoQ
+                      │
+            ┌─────────▼─────────┐
+            │ server            │  access list, rate limits, DNS cookies
+            └─────────┬─────────┘
+            ┌─────────▼─────────┐
+            │ overrides         │  local names and blocks: answered here
+            └─────────┬─────────┘
+            ┌─────────▼─────────┐     ┌──────────────────────┐
+            │ recursor          │◄───►│ cache (memory)       │
+            │  + DNSSEC         │     │  └─ store (disk log) │
+            └─────────┬─────────┘     └──────────────────────┘
+            ┌─────────▼─────────┐
+            │ upstream          │  one fresh socket and random ID per query
+            └─────────┬─────────┘
+                      ▼
+      root servers → TLD servers → the domain's own servers
+```
+
+- **Server** (`src/server`): every transport feeds the same pipeline, so the same access rules and overrides apply to all of them.
+- **Recursor** (`src/recursor`): walks from the root down to the servers responsible for a name. Each client query has a fixed work budget, so a hostile nameserver can't send it in circles.
+- **DNSSEC** (`src/dnssec`): checks the chain of signatures from the built-in root keys, before anything is cached.
+- **Upstream** (`src/upstream`): sends the actual queries. Random ports, IDs and letter case, plus DNS cookies, make answers hard to forge.
+- **Cache and store** (`src/cache`, `src/store`): both use the same compact encoding, so loading from disk is cheap.
+- **Wire** (`src/wire`): dnsink's own DNS message parser, fuzzed and free of `unsafe` code like the rest of the crate.
+
+It's a single async process (tokio). [`CLAUDE.md`](CLAUDE.md) describes the design in detail.
+
+## Known limitations
+
+- If the server has several addresses in the same network, UDP replies can come from a different address than the one asked, and clients ignore those. List each address in `listen` instead of using the wildcard.
+- Root key rollovers aren't picked up automatically (RFC 5011). The 2017 and 2024 root keys are built in; a later one needs an update or the `trust_anchors` setting.
+
+## Development
+
+```sh
+./ci.sh                                          # formatting, lints and tests
+cargo test --test recursor_live -- --ignored     # resolve real names from the root servers
+RUST_LOG=dnsink::recursor=trace cargo run -- -c dev.toml   # log every upstream query
+```
