@@ -1,0 +1,19 @@
+#!/bin/sh
+# Rust's bundled lld, linking a static PIE instead of the fixed-address
+# static binary rustc asks for on aarch64 musl, to keep ASLR. Everything in
+# it is position independent already (PIC is the default for Rust code and
+# for cc-rs), so only the start files and the output type change. Harmless
+# if a newer rustc asks for a static PIE itself.
+for arg do
+    shift
+    case "$arg" in
+        */crt1.o) arg=${arg%crt1.o}rcrt1.o ;;
+        */crtbegin.o | */crtbeginT.o) arg=${arg%/*}/crtbeginS.o ;;
+        */crtend.o) arg=${arg%/*}/crtendS.o ;;
+        -no-pie) arg=-pie ;;
+    esac
+    set -- "$@" "$arg"
+done
+# `-z text` makes anything that isn't position independent an error. rustc
+# puts rust-lld on the PATH.
+exec rust-lld "$@" -pie --no-dynamic-linker -z text

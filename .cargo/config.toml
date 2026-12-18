@@ -1,7 +1,7 @@
-# Static musl builds, x86_64 and aarch64, with zig as the C toolchain
-# (tools/zig-cc): C code (aws-lc, mimalloc) is compiled against zig's
-# bundled musl headers, never the host's glibc, and zig links the binary
-# with its musl libc, start files and libunwind. No musl or aarch64 cross
+# Static musl builds, x86_64 and aarch64. zig compiles the C code (aws-lc,
+# mimalloc; see tools/zig-cc) against its bundled musl headers, never the
+# host's glibc. Rust's own lld then links everything with the musl libc and
+# start files that come with the Rust target. No musl or aarch64 cross
 # toolchain is needed, only `zig` on PATH. A CC_<target> variable in the
 # environment still takes precedence for the C code.
 [env]
@@ -10,11 +10,16 @@ AR_x86_64_unknown_linux_musl = { value = "tools/zig-ar", relative = true, force 
 CC_aarch64_unknown_linux_musl = { value = "tools/zig-cc-aarch64-linux-musl", relative = true, force = false }
 AR_aarch64_unknown_linux_musl = { value = "tools/zig-ar", relative = true, force = false }
 
-# Rust's own musl start files and libc would clash with zig's.
 [target.x86_64-unknown-linux-musl]
-linker = "tools/zig-cc-x86_64-linux-musl"
-rustflags = ["-C", "link-self-contained=no"]
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes"]
 
+# The Cortex-A53 (Raspberry Pi 3 and Zero 2 W) can compute a wrong address in
+# rare instruction sequences, erratum 843419. The linker patches those.
 [target.aarch64-unknown-linux-musl]
-linker = "tools/zig-cc-aarch64-linux-musl"
-rustflags = ["-C", "link-self-contained=no"]
+linker = "tools/lld-static-pie"
+rustflags = [
+    "-C", "linker-flavor=ld.lld",
+    "-C", "link-self-contained=yes",
+    "-C", "link-arg=--fix-cortex-a53-843419",
+]
