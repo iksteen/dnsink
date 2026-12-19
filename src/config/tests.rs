@@ -29,7 +29,7 @@ fn defaults_match_the_design() {
     let c = Config::default();
     assert_eq!(
         c.listen,
-        ["0.0.0.0:53".parse().unwrap(), "[::]:53".parse().unwrap()]
+        [Listen::EachV4(53), Listen::Addr("[::]:53".parse().unwrap())]
     );
     assert_eq!(c.overrides.default_ttl(), 5);
     assert_eq!(DEFAULT_TTL, 5);
@@ -246,6 +246,12 @@ fn errors_name_the_problem() {
             "[server]\nlisten = [\"0.0.0.0:53\", \"192.168.1.2:53\"]",
             "conflicts",
         ),
+        (
+            "[server]\nlisten = [\"*:53\", \"192.168.1.2:53\"]",
+            "`192.168.1.2:53` conflicts with `*:53`",
+        ),
+        ("[server]\nlisten = [\"*:0\"]", "*:0"),
+        ("[server]\nlisten = [\"*\"]", "server.listen"),
         ("[server]\nmax_udp_payload = 100", "server.max_udp_payload"),
         ("[server.rate_limit]\nrate = 0", "server.rate_limit.rate"),
         ("[server.rate_limit]\nipv4_prefix = 33", "ipv4_prefix"),

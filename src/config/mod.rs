@@ -14,7 +14,8 @@ mod units;
 #[cfg(test)]
 mod tests;
 
-use std::net::{IpAddr, SocketAddr};
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -230,11 +231,38 @@ pub struct TlsSettings {
 
 // --- the checked result ------------------------------------------------------
 
+/// Where plain DNS is served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listen {
+    Addr(SocketAddr),
+    /// `*:PORT`: each IPv4 address of this machine by itself.
+    EachV4(u16),
+}
+
+impl Listen {
+    /// The addresses this covers, as a (possibly wildcard) address.
+    fn covers(&self) -> SocketAddr {
+        match *self {
+            Listen::Addr(a) => a,
+            Listen::EachV4(port) => (Ipv4Addr::UNSPECIFIED, port).into(),
+        }
+    }
+}
+
+impl fmt::Display for Listen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Listen::Addr(a) => a.fmt(f),
+            Listen::EachV4(port) => write!(f, "*:{port}"),
+        }
+    }
+}
+
 /// A validated configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Addresses served over UDP and TCP.
-    pub listen: Vec<SocketAddr>,
+    pub listen: Vec<Listen>,
     pub server: ServerConfig,
     pub udp: UdpConfig,
     pub tcp: TcpConfig,
@@ -423,28 +451,37 @@ fn parse_addrs(key: &str, list: &[String]) -> Result<Vec<SocketAddr>, ConfigErro
         .collect()
 }
 
-fn listen_addrs(listen: Option<&[String]>) -> Result<Vec<SocketAddr>, ConfigError> {
-    let default = ["0.0.0.0:53".to_string(), "[::]:53".to_string()];
-    parse_addrs("server.listen", listen.unwrap_or(&default))
+fn listen_addrs(listen: Option<&[String]>) -> Result<Vec<Listen>, ConfigError> {
+    let default = ["*:53".to_string(), "[::]:53".to_string()];
+    let mut all = Vec::new();
+    for s in listen.unwrap_or(&default) {
+        let each = s.strip_prefix("*:").and_then(|p| p.parse().ok());
+        all.push(match each {
+            Some(port) if port != 0 => Listen::EachV4(port),
+            _ => Listen::Addr(parse_addrs("server.listen", std::slice::from_ref(s))?[0]),
+        });
+    }
+    Ok(all)
 }
 
 /// No two listeners of one protocol may claim the same address and port
 /// (counting a wildcard as every address of its family).
-fn check_listeners(listen: &[SocketAddr], tls: Option<&TlsSettings>) -> Result<(), ConfigError> {
-    let mut tcp: Vec<(&str, SocketAddr)> = listen.iter().map(|a| ("server.listen", *a)).collect();
+fn check_listeners(listen: &[Listen], tls: Option<&TlsSettings>) -> Result<(), ConfigError> {
+    let mut tcp: Vec<(&str, Listen)> = listen.iter().map(|a| ("server.listen", *a)).collect();
     let mut udp = tcp.clone();
     if let Some(t) = tls {
-        tcp.extend(t.dot.iter().map(|a| ("tls.dot", *a)));
-        tcp.extend(t.doh.iter().map(|a| ("tls.doh", *a)));
-        udp.extend(t.doq.iter().map(|a| ("tls.doq", *a)));
-        udp.extend(t.doh3.iter().map(|a| ("tls.doh3", *a)));
+        tcp.extend(t.dot.iter().map(|a| ("tls.dot", Listen::Addr(*a))));
+        tcp.extend(t.doh.iter().map(|a| ("tls.doh", Listen::Addr(*a))));
+        udp.extend(t.doq.iter().map(|a| ("tls.doq", Listen::Addr(*a))));
+        udp.extend(t.doh3.iter().map(|a| ("tls.doh3", Listen::Addr(*a))));
     }
     if tcp.len() + udp.len() == 0 {
         return Err(invalid("server.listen", "no addresses to listen on"));
     }
     for (proto, list) in [("TCP", &tcp), ("UDP", &udp)] {
-        for (i, (key, addr)) in list.iter().enumerate() {
-            for (other_key, other) in &list[..i] {
+        for (i, (key, listen)) in list.iter().enumerate() {
+            for (other_key, other_listen) in &list[..i] {
+                let (addr, other) = (listen.covers(), other_listen.covers());
                 let same_family = other.is_ipv4() == addr.is_ipv4();
                 let overlap = other == addr
                     || (same_family
@@ -453,7 +490,9 @@ fn check_listeners(listen: &[SocketAddr], tls: Option<&TlsSettings>) -> Result<(
                 if overlap {
                     return Err(invalid(
                         *key,
-                        format!("`{addr}` conflicts with `{other}` in {other_key} ({proto})"),
+                        format!(
+                            "`{listen}` conflicts with `{other_listen}` in {other_key} ({proto})"
+                        ),
                     ));
                 }
             }

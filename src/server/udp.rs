@@ -31,10 +31,24 @@ impl Default for UdpConfig {
     }
 }
 
+impl UdpConfig {
+    pub fn limiter(&self) -> ConnectionLimiter {
+        ConnectionLimiter::new(self.max_inflight, self.max_inflight_per_client)
+    }
+}
+
 /// Serve queries on `socket` until the task is aborted. Sockets from
 /// [`super::bind::udp`] reply from the address each query was sent to.
 pub async fn serve<R: Resolver>(socket: Arc<UdpSocket>, handler: Arc<Handler<R>>, cfg: UdpConfig) {
-    let inflight = ConnectionLimiter::new(cfg.max_inflight, cfg.max_inflight_per_client);
+    serve_limited(socket, handler, Arc::new(cfg.limiter())).await;
+}
+
+/// [`serve`] with a limit on queries in flight shared with other sockets.
+pub async fn serve_limited<R: Resolver>(
+    socket: Arc<UdpSocket>,
+    handler: Arc<Handler<R>>,
+    inflight: Arc<ConnectionLimiter>,
+) {
     let mut buf = vec![0u8; MAX_QUERY_LEN];
     let mut receiver = pktinfo::Receiver::default();
     loop {

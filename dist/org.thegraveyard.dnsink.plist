@@ -4,8 +4,8 @@
   launchd daemon for dnsink on macOS. README.md has the install steps,
   including creating the _dnsink role account and its directories.
 
-  macOS lets any user bind port 53 on the wildcard addresses (the default
-  listeners), but only root on a specific address such as 192.168.1.2:53.
+  macOS lets any user bind port 53 on the wildcard addresses (what the default
+  listeners use there), but only root on a specific address such as 192.168.1.2:53.
 -->
 <plist version="1.0">
 <dict>

@@ -80,10 +80,9 @@ jobs:
           sudo install -m755 "target/$TARGET/release/dnsink" /usr/local/bin/dnsink
           sudo install -m644 dist/dnsink.service /etc/systemd/system/
           sudo mkdir -p /etc/dnsink
-          # On loopback only: systemd-resolved has port 53 on 127.0.0.53.
+          # The default listeners: systemd-resolved keeps 127.0.0.53.
+          sudo ss -lntup 'sport = :53' | grep -F 127.0.0.53
           sudo tee /etc/dnsink/dnsink.toml <<'EOF'
-          [server]
-          listen = ["127.0.0.1:53"]
           [cache]
           dir = "/var/cache/dnsink"
           [overrides.names]
@@ -99,6 +98,11 @@ jobs:
             test "$(ask nas.home.lan)" = 192.168.1.10
             test "$(ask x.ads.example +tcp)" = 0.0.0.0
           done
+          # It leaves resolved working, and follows new addresses.
+          resolvectl query github.com
+          sudo ip address add 10.53.53.53/32 dev lo
+          sleep 4
+          test "$(dig @10.53.53.53 +tries=5 +time=2 +short nas.home.lan)" = 192.168.1.10
           # Reload on request, with a changed config.
           echo 'answer = "nxdomain"' | sudo tee -a /etc/dnsink/dnsink.toml
           sudo systemctl reload dnsink

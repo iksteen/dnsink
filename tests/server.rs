@@ -7,6 +7,7 @@ use std::time::Duration;
 use dnsink::clock::SystemClock;
 use dnsink::overrides::{Action, Override, OverrideSet};
 use dnsink::server::acl::AccessList;
+use dnsink::server::plain::Plain;
 use dnsink::server::tcp::{self, TcpConfig};
 use dnsink::server::udp::{self, UdpConfig};
 use dnsink::server::{Handler, ServFail, ServerConfig};
@@ -264,6 +265,41 @@ async fn hostile_slow_queries_from_one_client_dont_starve_the_others() {
         answered, 10,
         "other clients keep their share of the in-flight budget"
     );
+}
+
+/// Several addresses don't multiply what one client may hold.
+#[tokio::test]
+async fn hostile_limits_are_shared_between_addresses() {
+    let handler = Arc::new(Handler::new(
+        ServerConfig::default(),
+        AccessList::default(),
+        Arc::new(OverrideSet::new(vec![], 5).unwrap()),
+        ServFail,
+        SystemClock::shared(),
+    ));
+    let tcp = TcpConfig {
+        max_connections_per_client: 1,
+        ..TcpConfig::default()
+    };
+    let plain = Plain::new(handler, &UdpConfig::default(), tcp);
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut addrs = Vec::new();
+    for _ in 0..2 {
+        // Two ports stand in for two addresses, which macOS doesn't have.
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        plain.listen(addr, &mut tasks).unwrap();
+        addrs.push(addr);
+    }
+    let mut first = TcpStream::connect(addrs[0]).await.unwrap();
+    tcp_send(&mut first, &query(1, "a.example")).await;
+    assert_eq!(tcp_recv(&mut first).await.rcode(), Rcode::SERVFAIL);
+    let mut second = TcpStream::connect(addrs[1]).await.unwrap();
+    let closed = timeout(Duration::from_secs(2), second.read(&mut [0u8; 1]))
+        .await
+        .expect("closed at once");
+    assert!(!matches!(closed, Ok(1..)), "over the shared limit");
 }
 
 /// A wildcard listener on a host with several addresses: clients ignore a

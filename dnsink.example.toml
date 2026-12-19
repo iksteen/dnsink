@@ -11,8 +11,12 @@
 # ignored, and the running config stays.
 
 [server]
-# Addresses to serve plain DNS on (UDP and TCP).
-# listen = ["0.0.0.0:53", "[::]:53"]
+# Addresses to serve plain DNS on (UDP and TCP). On Linux, "*" listens on
+# each IPv4 address of this machine by itself, and follows changes. It skips
+# addresses where another DNS server already runs, so systemd-resolved can
+# keep 127.0.0.53. "0.0.0.0" claims them all at once, and fails if one is
+# taken. On macOS the two are the same.
+# listen = ["*:53", "[::]:53"]
 # Largest UDP response; bigger ones are truncated so the client retries
 # over TCP.
 # max_udp_payload = 1232

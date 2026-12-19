@@ -6,12 +6,11 @@ use std::time::Duration;
 use dnsink::blocking::{Blocklists, fetch, update::Updater};
 use dnsink::clock::SystemClock;
 use dnsink::config::reload::Live;
-use dnsink::config::{self, Config};
+use dnsink::config::{self, Config, Listen};
 use dnsink::fdlimit;
 use dnsink::recursor::Recursor;
-use dnsink::server::tcp;
+use dnsink::server::plain::Plain;
 use dnsink::server::tls::{self, CertStore};
-use dnsink::server::udp;
 use dnsink::server::{Handler, bind, doh, doq};
 use dnsink::store::Store;
 use dnsink::upstream::net::RealNetwork;
@@ -221,18 +220,17 @@ async fn run(path: Option<PathBuf>, text: String, cfg: Config) -> Result<(), Str
 
     let mut tasks = JoinSet::new();
     let mut bound = Vec::new();
-    for &addr in &cfg.listen {
-        let sockets = bind::udp(addr).and_then(|u| Ok((u, bind::tcp(addr)?)));
-        match sockets {
-            Ok((udp_socket, tcp_listener)) => {
-                tasks.spawn(udp::serve(
-                    Arc::new(udp_socket),
-                    handler.clone(),
-                    cfg.udp.clone(),
-                ));
-                tasks.spawn(tcp::serve(tcp_listener, handler.clone(), cfg.tcp.clone()));
-                bound.push(format!("{addr} (udp, tcp)"));
+    let plain = Arc::new(Plain::new(handler.clone(), &cfg.udp, cfg.tcp.clone()));
+    for &listen in &cfg.listen {
+        let addr = match listen {
+            Listen::Addr(addr) => addr,
+            Listen::EachV4(port) => {
+                bound.push(plain.listen_each(port, &mut tasks)?);
+                continue;
             }
+        };
+        match plain.listen(addr, &mut tasks) {
+            Ok(()) => bound.push(format!("{addr} (udp, tcp)")),
             Err(e) if config::family_unavailable(&addr, &e) => {
                 tracing::warn!("skipping {addr}: IPv6 is not available ({e})");
             }

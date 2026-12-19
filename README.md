@@ -105,14 +105,14 @@ cd dnsink
 makepkg -si
 ```
 
-If the machine runs systemd-resolved, [set that up first](#systemd-resolved). Then edit the config and start the service:
+Edit the config and start the service:
 
 ```sh
 sudoedit /etc/dnsink/dnsink.toml
 sudo systemctl enable --now dnsink
 ```
 
-The package turns the disk cache on. Continue with step 5 below.
+The package turns the disk cache on. Continue with step 4 below.
 
 ## Install on Linux (systemd)
 
@@ -140,9 +140,7 @@ The package turns the disk cache on. Continue with step 5 below.
 
    For the disk cache, set `[cache] dir = "/var/cache/dnsink"`; the service creates that directory.
 
-3. If the machine runs systemd-resolved, as Ubuntu and Fedora do, [set that up first](#systemd-resolved). Otherwise port 53 is taken and dnsink won't start.
-
-4. Install and start the service:
+3. Install and start the service:
 
    ```sh
    sudo install -m644 dnsink.service /etc/systemd/system/
@@ -151,11 +149,15 @@ The package turns the disk cache on. Continue with step 5 below.
    journalctl -u dnsink
    ```
 
-5. Allow UDP and TCP port 53 from your LAN in the firewall, if there is one.
+4. Allow UDP and TCP port 53 from your LAN in the firewall, if there is one.
 
-6. Test from another machine with `dig @192.168.1.10 example.com`, using the server's address. Then set that address as the DNS server in your router's DHCP settings. Don't list a public resolver as the second server: clients would use it at random and miss your local names.
+5. Test from another machine with `dig @192.168.1.10 example.com`, using the server's address. Then set that address as the DNS server in your router's DHCP settings. Don't list a public resolver as the second server: clients would use it at random and miss your local names.
 
-To upgrade, repeat step 1 and run `sudo systemctl restart dnsink`.
+6. To have this machine use dnsink itself, see [systemd-resolved](#systemd-resolved) if it runs that, as Ubuntu and Fedora do. Otherwise put `nameserver 127.0.0.1` in `/etc/resolv.conf`.
+
+dnsink listens on every address of the machine, including ones that appear later, such as a VPN's. It skips addresses where another DNS server already runs and says so in its log (`NOT listening on`).
+
+To upgrade, repeat steps 1 and 3, then run `sudo systemctl restart dnsink`.
 
 ## Install on macOS (Homebrew)
 
@@ -177,7 +179,7 @@ sudo cat "$(brew --prefix)/var/log/dnsink/dnsink.log"
 
 Always pass `--sudo-service-user _dnsink`: without it, dnsink runs as root.
 
-Test it from another machine, then point DHCP at it, as in step 6 for Linux. For the Mac itself: `sudo networksetup -setdnsservers Ethernet 127.0.0.1`.
+Test it from another machine, then point DHCP at it, as in step 5 for Linux. For the Mac itself: `sudo networksetup -setdnsservers Ethernet 127.0.0.1`.
 
 - **Restart:** `sudo brew services restart dnsink --sudo-service-user _dnsink`
 - **Upgrade:** `brew update && brew upgrade dnsink`, then restart. Your config is kept; a changed default appears next to it as `dnsink.toml.default`.
@@ -225,7 +227,7 @@ The [notes for macOS](#notes-for-macos) below also apply.
    sudo cat /var/log/dnsink/dnsink.log
    ```
 
-4. Test it from another machine, then point DHCP at it, as in step 6 for Linux.
+4. Test it from another machine, then point DHCP at it, as in step 5 for Linux.
 
 To manage it:
 
@@ -234,7 +236,7 @@ To manage it:
 
 ### Notes for macOS
 
-- **Listen addresses:** keep the default wildcard addresses. Binding port 53 on a specific address needs root on macOS.
+- **Listen addresses:** keep the default. Listening on port 53 of a specific address needs root on macOS.
 - **The Mac gets answers but other devices don't:** if the macOS firewall is on, allow dnsink:
 
   ```sh
@@ -267,16 +269,9 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 ### On the machine running dnsink
 
-systemd-resolved keeps a small DNS server on `127.0.0.53`, port 53. That conflicts with dnsink's default of listening on every address: dnsink exits with `can't listen on 0.0.0.0:53: Address in use`. There are two ways to run both.
+systemd-resolved keeps a small DNS server on `127.0.0.53`, port 53. By default, dnsink listens on each of the machine's addresses separately and leaves that one alone, so the two run side by side.
 
-**Option 1: keep both (recommended, and best with Tailscale).** Give dnsink specific addresses, including the server's fixed LAN address:
-
-```toml
-[server]
-listen = ["127.0.0.1:53", "[::1]:53", "192.168.1.10:53"]
-```
-
-Then send the machine's own lookups to dnsink. Create `/etc/systemd/resolved.conf.d/dnsink.conf` (and the directory, if needed):
+To have the machine itself use dnsink too, create `/etc/systemd/resolved.conf.d/dnsink.conf` (and the directory, if needed):
 
 ```ini
 [Resolve]
@@ -286,26 +281,10 @@ Domains=~.
 
 `Domains=~.` makes dnsink the preferred server for all names, over the one your network hands out. VPNs that claim their own domains keep working.
 
-**Option 2: free port 53.** This suits a dedicated server: dnsink can keep its default listeners. Turn resolved's own DNS server off in the same file:
-
-```ini
-[Resolve]
-DNS=127.0.0.1
-Domains=~.
-DNSStubListener=no
-```
-
-`/etc/resolv.conf` usually points programs at `127.0.0.53`, which is now gone, so switch it to resolved's list of real servers:
-
-```sh
-sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
-```
-
-Either way, apply it in this order:
+Then apply and check it:
 
 ```sh
 sudo systemctl restart systemd-resolved
-sudo systemctl restart dnsink
 resolvectl query example.com
 ```
 
@@ -385,7 +364,7 @@ Don't check with `dig` on macOS, because it skips this split and asks dnsink dir
 If `ts.net` names don't resolve, the lookup is going straight to dnsink. Common causes:
 
 - **Tailscale's DNS is turned off on that device.** Turn it on with `sudo tailscale set --accept-dns=true`.
-- **`/etc/resolv.conf` points directly at dnsink** on a machine with systemd-resolved, as in [option 2](#systemd-resolved) above. Use option 1 on machines that run Tailscale.
+- **`/etc/resolv.conf` points directly at dnsink** on a machine with systemd-resolved. Point it at resolved again: `sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf`.
 
 Devices without Tailscale can't look up `ts.net` names. If one needs to reach a machine on your LAN by that name, add it to dnsink with its LAN address. Devices with Tailscale keep using the Tailscale address:
 
@@ -405,19 +384,7 @@ This is optional. It lets your devices use dnsink, including your local names, o
    allow = ["private", "100.64.0.0/10"]
    ```
 
-2. **Listen on the Tailscale address.** The default listeners already do. If you list addresses, add the output of `tailscale ip -4`:
-
-   ```toml
-   [server]
-   listen = ["127.0.0.1:53", "[::1]:53", "192.168.1.10:53", "100.101.2.3:53"]
-   ```
-
-   dnsink can't start until that address exists. The service retries every 2 seconds, but it's tidier to start it after Tailscale. Run `sudo systemctl edit dnsink` and add:
-
-   ```ini
-   [Unit]
-   After=tailscaled.service
-   ```
+2. **Listen on the Tailscale address.** By default dnsink already does, also when Tailscale starts later. If you've set `listen` in the config, remove it or add the output of `tailscale ip -4`.
 
 3. **Test it** from another Tailscale device: `dig @100.101.2.3 example.com`. If you've restricted access between devices in Tailscale, allow TCP and UDP port 53 to this machine.
 

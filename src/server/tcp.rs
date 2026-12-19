@@ -35,9 +35,25 @@ impl Default for TcpConfig {
     }
 }
 
+impl TcpConfig {
+    pub fn limiter(&self) -> ConnectionLimiter {
+        ConnectionLimiter::new(self.max_connections, self.max_connections_per_client)
+    }
+}
+
 /// Accept connections on `listener` until the task is aborted.
 pub async fn serve<R: Resolver>(listener: TcpListener, handler: Arc<Handler<R>>, cfg: TcpConfig) {
-    let limiter = ConnectionLimiter::new(cfg.max_connections, cfg.max_connections_per_client);
+    let limiter = Arc::new(cfg.limiter());
+    serve_limited(listener, handler, cfg, limiter).await;
+}
+
+/// [`serve`] with a limit on connections shared with other listeners.
+pub async fn serve_limited<R: Resolver>(
+    listener: TcpListener,
+    handler: Arc<Handler<R>>,
+    cfg: TcpConfig,
+    limiter: Arc<ConnectionLimiter>,
+) {
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(s) => s,
