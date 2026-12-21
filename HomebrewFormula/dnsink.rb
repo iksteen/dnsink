@@ -11,7 +11,7 @@ class Dnsink < Formula
   desc "Caching, recursive DNS resolver for your own network"
   homepage "https://github.com/iksteen/dnsink"
   # The latest release; release.sh updates the tag.
-  url "https://github.com/iksteen/dnsink.git", tag: "v0.3.0"
+  url "https://github.com/iksteen/dnsink.git", tag: "v0.3.1"
   license "MIT"
   # With --HEAD, what's on `main`: the tap's own clone, so the formula and the
   # source always match, and `brew update` brings in both.
