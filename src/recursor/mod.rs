@@ -12,6 +12,7 @@ mod classify;
 #[cfg(test)]
 mod dnssec_tests;
 mod hints;
+mod special;
 #[cfg(test)]
 mod tests;
 mod validate;
@@ -162,7 +163,8 @@ impl Delegation {
 
 /// The next glueless NS name of `deleg` to resolve, within the lookup cap.
 /// Names inside the zone itself can't be resolved without the zone
-/// (circular), so only out-of-zone names qualify.
+/// (circular), so only out-of-zone names qualify, and no public nameserver
+/// has a special name (`localhost` would even point at this machine).
 fn next_ns_lookup(deleg: &Delegation, looked_up: &[Name], limits: &Limits) -> Option<Name> {
     if looked_up.len() >= limits.max_ns_lookups_per_delegation {
         return None;
@@ -170,7 +172,12 @@ fn next_ns_lookup(deleg: &Delegation, looked_up: &[Name], limits: &Limits) -> Op
     deleg
         .ns
         .iter()
-        .find(|n| !looked_up.contains(n) && !deleg.has_addrs(n) && !n.is_subdomain_of(&deleg.zone))
+        .find(|n| {
+            !looked_up.contains(n)
+                && !deleg.has_addrs(n)
+                && !n.is_subdomain_of(&deleg.zone)
+                && !special::is_special(n)
+        })
         .cloned()
 }
 
@@ -780,7 +787,8 @@ impl<N: Network> Recursor<N> {
         step
     }
 
-    /// Resolve a single name: from the cache, or iteratively (validated).
+    /// Resolve a single name: special names right here, others from the
+    /// cache or iteratively (validated).
     fn resolve_one<'a>(
         &'a self,
         name: &'a Name,
@@ -788,6 +796,9 @@ impl<N: Network> Recursor<N> {
         ctx: &'a mut Ctx,
     ) -> BoxFut<'a, Result<Step, Fail>> {
         Box::pin(async move {
+            if let Some(step) = special::answer(name, qtype) {
+                return Ok(step);
+            }
             let key = (name.to_lowercase(), qtype);
             if ctx.stack.contains(&key) {
                 return Err(Fail::Cycle);

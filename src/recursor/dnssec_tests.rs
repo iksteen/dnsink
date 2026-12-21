@@ -1,6 +1,6 @@
 //! DNSSEC validation end to end, over a signed simulated hierarchy:
 //!
-//! - `.` (KSK + ZSK, NSEC) delegates `com` and `net` with DS, `test`
+//! - `.` (KSK + ZSK, NSEC) delegates `com` and `net` with DS, `info`
 //!   without (an unsigned TLD).
 //! - `com` (CSK, NSEC3 opt-out) delegates `example.com` with DS and
 //!   `insecure.com` without (opt-out: no NSEC3 for it).
@@ -20,11 +20,11 @@ use crate::wire::rdata::Dnskey;
 const ROOT: &str = "10.0.0.1";
 const COM: &str = "10.0.1.1";
 const NET: &str = "10.0.1.2";
-const TEST: &str = "10.0.1.3";
+const INFO: &str = "10.0.1.3";
 const EXAMPLE_COM: &str = "10.0.2.1";
 const EXAMPLE_NET: &str = "10.0.2.2";
 const INSECURE_COM: &str = "10.0.2.3";
-const UNSIGNED_TEST: &str = "10.0.2.4";
+const UNSIGNED_INFO: &str = "10.0.2.4";
 
 fn sa(ip: &str) -> SocketAddr {
     SocketAddr::new(ip.parse().unwrap(), 53)
@@ -114,7 +114,7 @@ fn build_world_with(
     let ex_com = example_com(&example_com_keys, &SignOptions::default());
     let (ex_net, ex_net_keys) = example_net(&example_net_opts);
     let insecure = Zone::new("insecure.com", "www.insecure.com 300 A 203.0.113.5");
-    let unsigned_test = Zone::new("unsigned.test", "www.unsigned.test 300 A 203.0.113.9");
+    let unsigned_info = Zone::new("unsigned.info", "www.unsigned.info 300 A 203.0.113.9");
 
     let com_keys = vec![SigningKey::ecdsa_p256(257)];
     let mut com = Zone::new(
@@ -141,10 +141,10 @@ fn build_world_with(
     delegate_ds(&mut net_zone, "example.net", &ex_net_keys);
     net_zone.sign(&net_keys, &SignOptions::default());
 
-    let test = Zone::new(
-        "test",
-        "unsigned.test 172800 NS ns1.unsigned.test
-         ns1.unsigned.test 172800 A 10.0.2.4",
+    let info = Zone::new(
+        "info",
+        "unsigned.info 172800 NS ns1.unsigned.info
+         ns1.unsigned.info 172800 A 10.0.2.4",
     );
 
     let root_keys = vec![SigningKey::ed25519(257), SigningKey::ed25519(256)];
@@ -154,8 +154,8 @@ fn build_world_with(
          a.nic.com 172800 A 10.0.1.1
          net 172800 NS a.nic.net
          a.nic.net 172800 A 10.0.1.2
-         test 172800 NS a.nic.test
-         a.nic.test 172800 A 10.0.1.3",
+         info 172800 NS a.nic.info
+         a.nic.info 172800 A 10.0.1.3",
     );
     delegate_ds(&mut root, "com", &com_keys);
     delegate_ds(&mut root, "net", &net_keys);
@@ -164,11 +164,11 @@ fn build_world_with(
     net.serve_zones(sa(ROOT), vec![root]);
     net.serve_zones(sa(COM), vec![com.clone()]);
     net.serve_zones(sa(NET), vec![net_zone]);
-    net.serve_zones(sa(TEST), vec![test]);
+    net.serve_zones(sa(INFO), vec![info]);
     net.serve_zones(sa(EXAMPLE_COM), vec![ex_com]);
     net.serve_zones(sa(EXAMPLE_NET), vec![ex_net]);
     net.serve_zones(sa(INSECURE_COM), vec![insecure]);
-    net.serve_zones(sa(UNSIGNED_TEST), vec![unsigned_test]);
+    net.serve_zones(sa(UNSIGNED_INFO), vec![unsigned_info]);
     World {
         net,
         anchors: vec![root_keys[0].ds(&Name::root())],
@@ -183,7 +183,7 @@ fn world() -> World {
 
 fn recursor(w: &World) -> Recursor<SimNetwork> {
     let cfg = RecursorConfig {
-        root_hints: vec![(n("a.root.test"), ROOT.parse().unwrap())],
+        root_hints: vec![(n("a.root.info"), ROOT.parse().unwrap())],
         ipv6: false,
         trust_anchors: w.anchors.clone(),
         ..RecursorConfig::default()
@@ -364,11 +364,11 @@ async fn insecure_delegations_are_insecure_not_bogus() {
     let res = ask(&r, "www.insecure.com", RType::A).await;
     assert_eq!(addrs(&res), [ip("203.0.113.5")]);
     assert!(!res.authenticated);
-    // The root proves no DS for test with NSEC.
-    let res = ask(&r, "www.unsigned.test", RType::A).await;
+    // The root proves no DS for info with NSEC.
+    let res = ask(&r, "www.unsigned.info", RType::A).await;
     assert_eq!(addrs(&res), [ip("203.0.113.9")]);
     assert!(!res.authenticated);
-    let res = ask(&r, "nope.unsigned.test", RType::A).await;
+    let res = ask(&r, "nope.unsigned.info", RType::A).await;
     assert_eq!(res.rcode, Rcode::NXDOMAIN);
 }
 

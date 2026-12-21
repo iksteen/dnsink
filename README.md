@@ -63,6 +63,8 @@ dir = "/var/cache/dnsink"          # on macOS, see the install steps
 
 If several patterns match, the most specific one wins. An overridden name never falls through to the internet: record types you didn't define get an empty answer. Override answers have a TTL of 5 seconds, so clients notice changes quickly.
 
+Names that only make sense on a local network are never looked up on the internet: `.local`, `.internal`, `home.arpa`, reverse lookups of private addresses and [a few more](src/recursor/special.rs). Unless you override them, dnsink says itself that they don't exist. `.lan` isn't officially reserved, so a mistyped `nsa.home.lan` does go to a root server. To stop that, add `"**.home.lan" = "nxdomain"`; your more specific names still win.
+
 Check a file with `dnsink -c FILE --check`. dnsink reloads its config when the file changes. Access rules, overrides, blocking, rate limits and cookies apply at once; everything else needs a restart. If the new file has errors, dnsink logs them and keeps the running config.
 
 **Who may use it:** by default only loopback, private (RFC 1918, IPv6 ULA) and link-local addresses. Add other networks under `[access] allow`. Don't open dnsink to the whole internet.

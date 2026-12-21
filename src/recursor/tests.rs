@@ -17,7 +17,7 @@ fn sa(ip: &str) -> SocketAddr {
 const ROOT: &str = "10.0.0.1";
 const COM: &str = "10.0.1.1";
 const NET: &str = "10.0.1.2";
-const TEST: &str = "10.0.1.3";
+const INFO: &str = "10.0.1.3";
 const ORG: &str = "10.0.1.4";
 const EXAMPLE_COM: &str = "10.0.2.1";
 const EXAMPLE_NET: &str = "10.0.2.2";
@@ -35,8 +35,8 @@ fn root_zone() -> Zone {
          a.nic.com 172800 A 10.0.1.1
          net 172800 NS a.nic.net
          a.nic.net 172800 A 10.0.1.2
-         test 172800 NS a.nic.test
-         a.nic.test 172800 A 10.0.1.3
+         info 172800 NS a.nic.info
+         a.nic.info 172800 A 10.0.1.3
          org 172800 NS a.nic.org
          a.nic.org 172800 A 10.0.1.4",
     )
@@ -66,7 +66,7 @@ fn example_com_zone() -> Zone {
     )
 }
 
-/// The standard world: root, com, net, test, org, and a few domains.
+/// The standard world: root, com, net, info, org, and a few domains.
 fn world() -> SimNetwork {
     let net = SimNetwork::new();
     net.serve_zones(sa(ROOT), vec![root_zone()]);
@@ -96,7 +96,7 @@ fn world() -> SimNetwork {
 
 fn config() -> RecursorConfig {
     RecursorConfig {
-        root_hints: vec![(n("a.root.test"), ROOT.parse().unwrap())],
+        root_hints: vec![(n("a.root.info"), ROOT.parse().unwrap())],
         ipv6: false,
         // Unsigned world: validation off (see dnssec_tests for signed ones).
         trust_anchors: Vec::new(),
@@ -145,6 +145,54 @@ async fn resolves_from_the_root() {
     assert_eq!(res.rcode, Rcode::NOERROR);
     assert_eq!(addrs(&res), [ip("192.0.2.80")]);
     assert_eq!(net.log().len(), 3, "root, com, example.com");
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_names_never_leave_the_network() {
+    let net = world();
+    let r = recursor_with(&net, config());
+    for (name, qtype) in [
+        ("printer.local", RType::A),
+        ("nas.home.arpa", RType::AAAA),
+        ("10.1.168.192.in-addr.arpa", RType::PTR),
+        ("_dns.resolver.arpa", RType(64)),
+        ("localhost", RType::A),
+    ] {
+        let res = ask(&r, name, qtype).await;
+        assert_ne!(res.rcode, Rcode::SERVFAIL, "{name}");
+        assert!(!res.authenticated, "{name}");
+        assert!(net.log().is_empty(), "{name}: {:?}", net.log());
+    }
+    // Except for the proof that such a zone is unsigned.
+    ask(&r, "home.arpa", RType::DS).await;
+    assert!(!net.log().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn hostile_public_names_pointing_at_local_ones() {
+    let net = world();
+    net.serve_zones(
+        sa(INFO),
+        vec![Zone::new(
+            "info",
+            "alias.info 300 CNAME nas.local
+             broken.info 172800 NS localhost
+             broken.info 172800 NS ns1.corp.internal",
+        )],
+    );
+    let r = recursor_with(&net, config());
+    let res = ask(&r, "alias.info", RType::A).await;
+    assert_eq!(res.rcode, Rcode::NXDOMAIN);
+    assert_eq!(res.answers.len(), 1, "the CNAME");
+
+    // Neither looked up nor, for localhost, asked: that's this machine.
+    let res = ask(&r, "www.broken.info", RType::A).await;
+    assert_eq!(res.rcode, Rcode::SERVFAIL);
+    let asked: Vec<SocketAddr> = net.log().iter().map(|q| q.server).collect();
+    assert!(
+        asked.iter().all(|s| [sa(ROOT), sa(INFO)].contains(s)),
+        "{asked:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -430,8 +478,8 @@ async fn priming_replaces_hints() {
     let net = world();
     let mut root = root_zone();
     root.records.extend(parse_records(
-        ". 518400 NS b.root.test
-         b.root.test 518400 A 10.0.0.2",
+        ". 518400 NS b.root.info
+         b.root.info 518400 A 10.0.0.2",
     ));
     net.serve_zones(sa(ROOT), vec![root.clone()]);
     net.serve_zones(sa("10.0.0.2"), vec![root]);
@@ -597,15 +645,15 @@ async fn hostile_poisoned_records_are_not_cached() {
 async fn hostile_circular_glue() {
     let net = world();
     net.serve_zones(
-        sa(TEST),
+        sa(INFO),
         vec![Zone::new(
-            "test",
-            "a.test 172800 NS ns.b.test
-             b.test 172800 NS ns.a.test",
+            "info",
+            "a.info 172800 NS ns.b.info
+             b.info 172800 NS ns.a.info",
         )],
     );
     let r = recursor(&net);
-    let res = ask(&r, "www.a.test", RType::A).await;
+    let res = ask(&r, "www.a.info", RType::A).await;
     assert_eq!(res.rcode, Rcode::SERVFAIL);
     assert_within_budget(&net, &r);
     assert!(net.log().len() < 20, "{} queries", net.log().len());
@@ -615,13 +663,13 @@ async fn hostile_circular_glue() {
 async fn hostile_in_zone_nameserver_without_glue() {
     let net = world();
     net.serve_zones(
-        sa(TEST),
-        vec![Zone::new("test", "c.test 172800 NS ns.c.test")],
+        sa(INFO),
+        vec![Zone::new("info", "c.info 172800 NS ns.c.info")],
     );
     let r = recursor(&net);
-    let res = ask(&r, "www.c.test", RType::A).await;
+    let res = ask(&r, "www.c.info", RType::A).await;
     assert_eq!(res.rcode, Rcode::SERVFAIL);
-    // root + test; then nothing can be asked.
+    // root + info; then nothing can be asked.
     assert!(net.log().len() <= 3, "{} queries", net.log().len());
 }
 
@@ -632,17 +680,17 @@ async fn hostile_nxns_fanout_is_capped() {
     // victim's domain, hoping we look them all up.
     let mut text = String::new();
     for i in 0..50 {
-        text.push_str(&format!("sub.attacker.test 300 NS ns{i}.victim.org\n"));
+        text.push_str(&format!("sub.attacker.info 300 NS ns{i}.victim.org\n"));
     }
     net.serve_zones(
-        sa(TEST),
+        sa(INFO),
         vec![Zone::new(
-            "test",
-            "attacker.test 172800 NS ns.attacker.test
-             ns.attacker.test 172800 A 10.0.3.1",
+            "info",
+            "attacker.info 172800 NS ns.attacker.info
+             ns.attacker.info 172800 A 10.0.3.1",
         )],
     );
-    net.serve_zones(sa("10.0.3.1"), vec![Zone::new("attacker.test", &text)]);
+    net.serve_zones(sa("10.0.3.1"), vec![Zone::new("attacker.info", &text)]);
     let victim = Arc::new(AtomicUsize::new(0));
     let v = victim.clone();
     net.serve_zones(
@@ -658,7 +706,7 @@ async fn hostile_nxns_fanout_is_capped() {
         Behavior::Reply(Zone::new("victim.org", "").answer(q))
     });
     let r = recursor(&net);
-    let res = ask(&r, "www.sub.attacker.test", RType::A).await;
+    let res = ask(&r, "www.sub.attacker.info", RType::A).await;
     assert_eq!(res.rcode, Rcode::SERVFAIL);
     let hits = victim.load(Ordering::SeqCst);
     assert!(
@@ -756,11 +804,11 @@ async fn hostile_endless_delegation_hits_the_limits() {
     let net = world();
     // Every server delegates one label deeper, forever, back to itself.
     net.serve_zones(
-        sa(TEST),
+        sa(INFO),
         vec![Zone::new(
-            "test",
-            "deep.test 172800 NS ns.deep.test
-             ns.deep.test 172800 A 10.0.5.1",
+            "info",
+            "deep.info 172800 NS ns.deep.info
+             ns.deep.info 172800 A 10.0.5.1",
         )],
     );
     net.add_server(sa("10.0.5.1"), |q, _| {
@@ -768,8 +816,8 @@ async fn hostile_endless_delegation_hits_the_limits() {
         let mut r = reply_to(q);
         r.header.aa = false;
         let child = qname.to_string();
-        r.authorities = parse_records(&format!("{child} 300 NS ns.deep.test"));
-        r.additionals = parse_records("ns.deep.test 300 A 10.0.5.1");
+        r.authorities = parse_records(&format!("{child} 300 NS ns.deep.info"));
+        r.additionals = parse_records("ns.deep.info 300 A 10.0.5.1");
         Behavior::Reply(r)
     });
     let labels = vec!["x"; 60].join(".");
@@ -780,7 +828,7 @@ async fn hostile_endless_delegation_hits_the_limits() {
             ..config()
         },
     );
-    let res = ask(&r, &format!("{labels}.deep.test"), RType::A).await;
+    let res = ask(&r, &format!("{labels}.deep.info"), RType::A).await;
     assert_eq!(res.rcode, Rcode::SERVFAIL);
     assert_within_budget(&net, &r);
 }
@@ -792,12 +840,12 @@ async fn hostile_budget_caps_total_work() {
     let mut text = String::new();
     for i in 0..20 {
         text.push_str(&format!(
-            "slow.test 172800 NS ns{i}.slow.test\nns{i}.slow.test 172800 A 10.0.6.{}\n",
+            "slow.info 172800 NS ns{i}.slow.info\nns{i}.slow.info 172800 A 10.0.6.{}\n",
             i + 1
         ));
         net.add_server(sa(&format!("10.0.6.{}", i + 1)), |_, _| Behavior::Silent);
     }
-    net.serve_zones(sa(TEST), vec![Zone::new("test", &text)]);
+    net.serve_zones(sa(INFO), vec![Zone::new("info", &text)]);
     let r = recursor_with(
         &net,
         RecursorConfig {
@@ -808,7 +856,7 @@ async fn hostile_budget_caps_total_work() {
             ..config()
         },
     );
-    let res = ask(&r, "www.slow.test", RType::A).await;
+    let res = ask(&r, "www.slow.info", RType::A).await;
     assert_eq!(res.rcode, Rcode::SERVFAIL);
     // Each budgeted query may make several UDP attempts; count those.
     let attempts = r.cfg.upstream.udp_attempts.max(1);
